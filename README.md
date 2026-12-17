@@ -55,6 +55,2236 @@ If you'd like to explore how to implement this, share:
 • Your daily log volume or current pain points (e.g., high Datadog/Splunk bills, slow queries)
 I can map out a concrete reference architecture or migration path for your stack.
 
+Building an observability pipeline backed by object storage (S3/GCS/R2) and DuckDB is a practical, ultra-low-cost "zero-cluster" architecture—often called a Serverless Observability Lakehouse. Because DuckDB has native, multi-threaded HTTPFS/S3 reading capabilities and excels at scanning Parquet files, you completely eliminate the cost and operational overhead of running a 24/7 database cluster (like ClickHouse or Elasticsearch).
+
+1. End-to-End Architecture
+
+Hide Code
+Download diagram SVG
+ASCII
+[App / OTel SDK] ──(OTLP)──> [OTel Collector / Vector] ──(Batched Parquet)──> [S3 / Object Storage]
+                                                                                     ▲
+                                                                                     │ (Query on Demand)
+                                                                             [DuckDB / MotherDuck]
+Use code with caution.
+• Ingestion & Buffering: Your applications emit structured JSON wide events (or OTel spans) via OTLP to a lightweight collector like Vector or the OpenTelemetry Collector.
+• Micro-Batching to Parquet: Instead of streaming single rows to S3 (which causes massive PUT API costs and the "small file problem"), the collector buffers events in memory or on local disk for 30–60 seconds (or up to ~64MB–128MB) and flushes them as compressed Apache Parquet files (using ZSTD compression).
+• Hive Partitioning: Files are written to object storage using time- and service-based prefixes so DuckDB can skip irrelevant files during queries:
+s3://my-obs-logs/service=checkout/year=2026/month=12/day=16/hour=20/part-001.parquet
+• Stateless Querying: When an engineer needs to debug an issue or a dashboard refreshes, DuckDB spins up on demand (locally on a laptop, inside a serverless function, or via a lightweight API server), reads only the relevant Parquet partitions over HTTP range requests, and shuts down.
+
+2. Why DuckDB + Parquet Works Well for Wide Events
+
+• Schema Evolution Built-In: Wide events naturally accumulate new attributes as developers add context (e.g., adding stripe_retry_count during a deploy). DuckDB’s read_parquet(..., union_by_name=true) seamlessly merges schemas across older and newer Parquet files on the fly without requiring migrations.
+• Native JSON & Nested Structs: If you don't want to flatten every field upfront, Parquet natively stores nested maps/structs, and DuckDB’s JSON extension allows you to query dynamic attributes at near-columnar speeds.
+• Predicate Pushdown & Pruning: Parquet stores min/max statistics per row group. When you query WHERE trace_id = 'abc-123' or WHERE status_code >= 500, DuckDB reads the file footers first and skips downloading data blocks that don't match, saving bandwidth and latency.
+
+3. Practical Hurdles & How to Solve Them
+
+While powerful, an S3 + DuckDB setup has distinct operational trade-offs compared to an always-on database:
+
+Challenge	Why It Happens	Modern Solution
+Ingestion Latency (30s–2m)	S3 does not support row-level appends; buffering is required to create healthy Parquet file sizes.	Acceptable for post-incident debugging and async analytics. If you need sub-second live tailing, fork a copy of errors to a lightweight ring buffer or stdout.
+The "Small File" Problem	Writing tiny 50KB Parquet files every few seconds degrades DuckDB query planning and spikes S3 LIST/GET costs.	Run an asynchronous background compaction job (using DuckDB itself or a scheduled Lambda/cron) every hour to merge small files into 128MB–256MB blocks.
+No Built-In Alerting Engine	DuckDB is an embedded OLAP engine, not a stateful daemon watching streams.	Use a lightweight scheduler (e.g., cron, GitHub Actions, or a small Go worker) that executes DuckDB SQL alert queries every minute against the latest partition and fires webhooks to PagerDuty/Slack.
+Query UI & Auth	Engineers don't want to write raw S3 credentials in their terminal during an outage.	Pair DuckDB with MotherDuck (for serverless cloud execution + sharing), Evidence.dev / Grafana (via DuckDB data source plugins), or expose a local DuckDB MCP server to your AI coding assistant.
+
+
+4. Example DuckDB Query Pattern
+
+With union_by_name and Hive partitioning enabled, investigating an incident across billions of wide events requires zero pre-indexing:
+sql
+INSTALL httpfs; LOAD httpfs;
+
+SELECT 
+    service,
+    build_hash,
+    error_type,
+    count(*) AS error_count,
+    quantile_cont(duration_ms, 0.99) AS p99_latency
+FROM read_parquet(
+    's3://my-obs-logs/*/*/*/*/*.parquet', 
+    hive_partitioning = true, 
+    union_by_name = true
+)
+WHERE year = 2026 AND month = 12 AND day = 16 AND hour >= 18
+  AND status_code >= 500
+GROUP BY ALL
+ORDER BY error_count DESC;
+Use code with caution.
+
+When to Choose This vs. ClickHouse / Managed SaaS
+
+• Choose Object Storage + DuckDB if your log volume is low-to-moderate (under a few terabytes per day), you want pennies-per-gigabyte retention for years, and you can tolerate a ~1-minute delay before logs appear in queries.
+• Graduate to ClickHouse / VictoriaLogs when you need real-time (sub-second) alerting, high-concurrency live dashboards queried by dozens of engineers simultaneously, or massive ingestion throughput where S3 API costs start rivaling compute costs.
+Would you like to see a concrete configuration for Vector / OpenTelemetry Collector to batch and flush Parquet to S3, or explore how to wire DuckDB into Grafana or an AI MCP server for querying?
+
+Making an Object Storage + DuckDB logging architecture portable across cloud, hybrid, and fully offline/air-gapped environments comes down to standardizing on the S3 API protocol and environment-driven configuration.
+Because DuckDB, OpenTelemetry, and modern collectors treat local disks and S3-compatible HTTP endpoints almost identically, you can deploy the exact same pipeline artifacts everywhere without changing a single line of application code or SQL.
+
+1. The Storage Abstraction: S3-Compatible API Everywhere
+
+Instead of coupling your collectors and queries to AWS-specific SDKs or IAM roles, standardize on the S3 wire protocol as your universal storage interface.
+• Cloud (AWS / GCP / Cloudflare): Point directly to native object storage (s3://, gs:// via S3 interoperability, or Cloudflare R2).
+• Hybrid / On-Prem / Edge: Deploy a lightweight, single-binary S3-compatible server like MinIO, Garage, or SeaweedFS on your local servers or Kubernetes clusters.
+• Fully Offline / Single-Machine Local: You have two seamless options:
+	1. Zero-Daemon Local Filesystem: DuckDB’s read_parquet() syntax accepts both s3://bucket/path/*.parquet and /var/log/parquet/path/*.parquet transparently. Simply swap the URI prefix via an environment variable (LOG_STORAGE_URI).
+	2. Local MinIO / RustFS Container: Run a single 50MB S3 binary in Docker/Podman locally so even the authentication and HTTP transport layers remain 100% identical to production.
+
+2. Unified Collector & Ingestion Layer
+
+Your application should never know where logs are going—it simply emits OTLP (over gRPC or HTTP) to localhost:4318. A single declarative collector config (using Vector or OpenTelemetry Collector) handles buffering and Parquet conversion across all environments:
+yaml
+# Example Vector Configuration (Identical across Cloud, Hybrid, and Local)
+sources:
+  otel_in:
+    type: opentelemetry
+    grpc:
+      address: 0.0.0.0:4317
+    http:
+      address: 0.0.0.0:4318
+
+sinks:
+  parquet_archive:
+    type: aws_s3 # Works with AWS S3, MinIO, R2, or LocalStack
+    inputs: ["otel_in.logs"]
+    bucket: "${LOG_BUCKET:-obs-logs}"
+    endpoint: "${S3_ENDPOINT:-https://amazonaws.com}"
+    key_prefix: "service={{ service }}/year=%Y/month=%m/day=%d/hour=%H/"
+    encoding:
+      codec: parquet
+      parquet:
+        compression: zstd
+    batch:
+      max_bytes: 67108864 # 64MB
+      timeout_secs: 60
+    buffer:
+      type: disk          # Survives network outages in hybrid/offline modes
+      max_size: 10737418240 # 10GB local disk buffer
+      when_full: block
+Use code with caution.
+• How This Enables Hybrid & Offline Resilience: Notice the buffer.type: disk block. In a hybrid or intermittent-connectivity setup (e.g., retail stores, factory floors, ships, or a developer laptop on a plane), the collector writes batched Parquet chunks to a local disk queue if the remote S3 endpoint is unreachable, and automatically drains them when connectivity returns.
+
+3. Portable Querying with DuckDB Secrets & Macros
+
+To keep your SQL queries, dashboards, and AI agent tools completely agnostic to where the Parquet files live, encapsulate connection details inside a DuckDB initialization script (init.sql) loaded at startup.
+• Dynamic Storage Initialization (init.sql):sql
+INSTALL httpfs; LOAD httpfs;
+
+-- Configure S3 credentials/endpoint dynamically from environment variables
+CREATE OR REPLACE SECRET obs_s3 (
+    TYPE s3,
+    KEY_ID getenv('S3_ACCESS_KEY'),
+    SECRET getenv('S3_SECRET_KEY'),
+    REGION getenv('S3_REGION'),
+    ENDPOINT getenv('S3_ENDPOINT'),
+    URL_STYLE getenv('S3_URL_STYLE'), -- 'path' for MinIO/local, 'vhost' for AWS
+    USE_SSL getenv('S3_USE_SSL')
+);
+
+-- Create a unified view that abstracts the physical path
+CREATE OR REPLACE VIEW wide_events AS
+SELECT * FROM read_parquet(
+    getenv('LOG_ROOT_PATH') || '/*/*/*/*/*.parquet',
+    hive_partitioning = true,
+    union_by_name = true
+);
+Use code with caution.
+• Why This Works Everywhere:
+	• In Cloud: Set LOG_ROOT_PATH='s3://prod-obs-bucket' and S3_ENDPOINT='https://amazonaws.com'.
+	• In Hybrid/On-Prem: Set LOG_ROOT_PATH='s3://local-obs-bucket', S3_ENDPOINT='minio.internal:9000', and S3_USE_SSL='false'.
+	• Fully Offline (No S3 daemon): Simply override the view to point directly to disk: LOG_ROOT_PATH='/data/obs-logs'.
+	• Application & AI Queries: Every dashboard, CLI script, and MCP server simply runs SELECT * FROM wide_events WHERE ... without ever knowing whether the files are in AWS S3, an on-prem MinIO cluster, or a local folder.
+
+4. Handling Air-Gapped & Offline Environments
+
+DuckDB normally downloads extensions (like httpfs or json) over the internet on first run, which will fail in an air-gapped or offline environment. To guarantee 100% offline parity:
+1. Pre-Bundle DuckDB Extensions: In your base container image or developer setup script, run duckdb -c "INSTALL httpfs; INSTALL json;" during the build phase so extensions are cached locally inside ~/.duckdb/extensions/ (or set SET extension_directory='/opt/duckdb/extensions';).
+2. Hybrid Tiered Sync (Optional): In hybrid setups where edge nodes write to a local MinIO instance, run a lightweight sync daemon (rclone sync or MinIO site replication) to replicate local Parquet partitions up to central cloud object storage whenever bandwidth allows. Your central DuckDB instance can then query across both cloud buckets and edge buckets seamlessly.
+
+Summary Matrix Across Environments
+
+
+Layer	Cloud (Prod)	Hybrid / On-Prem	Fully Offline / Local
+App Instrumentation	OTel SDK -> localhost:4317	OTel SDK -> localhost:4317	OTel SDK -> localhost:4317
+Collector	Vector / OTel Collector	Vector / OTel Collector (disk buffered)	Vector / OTel Collector
+Storage Backend	AWS S3 / GCS / R2	MinIO / Garage / SeaweedFS	Local filesystem or local MinIO container
+Query Engine	DuckDB (wide_events view)	DuckDB (wide_events view)	DuckDB (wide_events view, pre-cached extensions)
+
+Would you like to see a Docker Compose starter template that demonstrates this exact local/hybrid setup (App + Vector + MinIO + DuckDB), or explore how to structure the wide-event schema in your application code?
+
+For querying, storage efficiency, and analytical speed in DuckDB, Apache Parquet is dramatically better than JSONL, though JSONL still wins for human readability, zero-latency appending, and handling wildly unpredictable schemas.
+Because OpenTelemetry (OTel) payloads are deeply nested (Resource attributes, Scope attributes, Span/Log attributes, arrays, and maps) and contain massive amounts of repeated keys, the trade-offs between the two formats are sharp.
+
+Parquet vs. JSONL for OpenTelemetry
+
+
+Attribute	Apache Parquet	JSONL (Newline-Delimited JSON)
+Storage Size	5x–15x smaller (columnar encoding + ZSTD compression eliminates repeated OTel keys).	Bloated (repeats keys like "service.name", "http.status_code" on every single line).
+DuckDB Query Speed	10x–100x faster (reads only requested columns; skips row groups via min/max stats).	Slow (must download and parse every byte of every JSON object just to filter one field).
+S3 Bandwidth Costs	Very Low (HTTP range requests fetch only the exact columns needed for the query).	High (DuckDB must download the entire compressed .jsonl.zst file to scan it).
+Schema Flexibility	Moderate (requires schema inference per batch; type conflicts like "200" vs 200 cause errors).	Total (accepts arbitrary, deeply nested, or changing JSON structures without failing).
+Write / Append Latency	High (must buffer rows in memory/disk to build column chunks before writing).	Near-Zero (can append line-by-line immediately to disk or stdout).
+Human Inspection	Requires Tooling (binary format; needs DuckDB, parquet-tools, or Python to read).	Native (readable with cat, jq, grep, or any text editor).
+
+
+Why OTel Specifically Punishes JSONL
+
+OpenTelemetry data has two traits that make JSONL painful at scale:
+1. Heavy Metadata Repetition: Every single OTel log or span carries resource attributes (k8s.pod.name, cloud.region, deployment.environment, telemetry.sdk.version). In JSONL, those exact strings are serialized millions of times. Parquet’s dictionary encoding stores each unique string once per row group and replaces millions of copies with tiny integer pointers.
+2. Wide Payloads, Narrow Queries: A rich OTel wide event might have 80 to 150 attributes, while an incident query only inspects 4 of them (timestamp, service.name, trace_id, error.message). With JSONL, DuckDB still has to read and deserialize all 150 fields for every row. Parquet ignores the other 146 columns completely.
+
+The Catch: Where Parquet Trips Up with OTel
+
+If you choose Parquet for OTel, you have to guard against two classic failure modes:
+• Type Collisions (INT vs. STRING): If Service A emits http.status_code: 200 (integer) and Service B emits http.status_code: "200" (string), Parquet writers will either reject the batch or fail when DuckDB merges files with union_by_name=true.
+	• Fix: Enforce OTel semantic conventions in your collector, or serialize dynamic/untrusted attribute bags into a MAP(VARCHAR, VARCHAR) or native JSON column while keeping core fields strongly typed.
+• Deeply Nested OTel Protobuf Structures: Raw OTLP JSON has arrays of key/value structs (attributes: [{"key": "user.id", "value": {"stringValue": "123"}}]), which are miserable to query in SQL.
+	• Fix: Configure your collector (Vector or OTel Collector) to flatten OTel attributes into top-level columns (or a clean key-value map) before writing to Parquet.
+
+Best-of-Both-Worlds Pattern
+
+In practice, many teams use both at different stages of the lifecycle:
+1. Hot / Local Edge (JSONL): Applications write JSONL to stdout or a local rolling file for instant jq debugging and zero-latency durability.
+2. Warm / Long-Term Storage (Parquet): The collector tails or receives OTLP, normalizes types, batches every 30–60 seconds, and writes ZSTD-compressed Parquet to object storage for DuckDB.
+Would you like to see how to configure Vector or the OTel Collector to flatten raw OTel attributes into clean Parquet columns without schema collisions, or check how DuckDB's native JSON type performs inside Parquet?
+
+Yes—in fact, LLMs are significantly better and more reliable at investigating Parquet through DuckDB SQL than reading raw JSONL directly.
+While LLMs cannot natively read raw .parquet binary files (because Parquet is a compressed, columnar binary format), giving an LLM a DuckDB tool (such as a DuckDB MCP server or CLI wrapper) makes Parquet far superior to JSONL for AI-assisted debugging.
+
+Why DuckDB + Parquet Beats Raw JSONL for LLMs
+
+
+Dimension	Parquet via DuckDB (SQL Tool)	Raw JSONL (File Reading / Context Stuffing)
+Context Window Efficiency	High. DuckDB aggregates, filters, and slices millions of rows down to a tiny, dense result table (e.g., 15 rows) before the LLM ever sees a single token.	Terrible. Reading 5,000 lines of verbose OTel JSONL burns tens of thousands of tokens on repeated keys ("service.name", "timestamp"), causing context truncation or "lost in the middle" degradation.
+Schema Discovery	Instant & Deterministic. The LLM runs DESCRIBE wide_events; or SUMMARIZE wide_events; in milliseconds to see exact column names, types, null percentages, and min/max values.	Guesswork. The LLM has to sample random lines and hope every possible key appears in that sample.
+Analytical Reasoning	Exact Math. LLMs are notoriously bad at counting, computing p99 latencies, or correlating timestamps across raw JSON lines. Offloading math to DuckDB SQL guarantees 100% accuracy.	Hallucination-Prone. Asking an LLM to count error rates or compute averages over raw JSONL lines frequently leads to arithmetic errors.
+Token Cost & Speed	Low Cost / Fast. Only the SQL query and compact result set cross the LLM boundary.	Expensive / Slow. Stuffing raw logs into prompts spikes input token costs and inference latency.
+
+
+How the LLM Workflow Works in Practice
+
+When you connect an LLM (like Claude Code, Cursor, or an autonomous SRE agent) to your observability lakehouse via a DuckDB MCP Server, the LLM doesn't "read" files line-by-line—it acts like a data analyst:
+1. Inspects the Schema: The LLM first calls DESCRIBE SELECT * FROM wide_events LIMIT 1; to understand available columns (service, trace_id, build_hash, error_type, etc.).
+2. Runs Broad Aggregations: Instead of dumping logs, it executes a targeted query:sql
+SELECT service, error_type, count(*) 
+FROM wide_events 
+WHERE year=2026 AND month=12 AND day=16 AND status_code >= 500 
+GROUP BY ALL ORDER BY 3 DESC LIMIT 10;
+Use code with caution.
+3. Drills Down into Specific Traces: Once it spots an anomaly, it pulls only the specific rows for that trace_id or user_id—perhaps formatting that final 5-row result as JSON (duckdb -json) so it can inspect nested error messages or stack traces cleanly.
+
+The One Caveat: Deeply Nested Columns
+
+If your Parquet files store dynamic OTel attributes inside deeply nested STRUCT or MAP columns, LLMs occasionally stumble on dialect-specific DuckDB map/struct extraction syntax (e.g., attributes['http.route'] vs json_extract_string).
+• How to prevent this: Flatten your most important OTel attributes (service_name, trace_id, span_id, status_code, duration_ms, user_id, error_message) into top-level columns during collection, and expose a pre-built wide_events SQL view so the LLM only ever has to write simple, flat SELECT ... WHERE ... queries.
+Would you like a minimal setup guide for connecting an LLM to your Parquet logs via a DuckDB MCP server, or an example of pre-flattening OTel attributes so LLM SQL queries never trip on nested schemas?
+
+To connect an LLM (such as Claude Desktop, Claude Code, Cursor, or VS Code) directly to your Parquet observability logs, use the official open-source mcp-server-motherduck package. Despite the name, it runs completely locally via uvx against local DuckDB databases, in-memory instances, local Parquet directories, or S3-compatible object storage—no MotherDuck account is required. [1] (/goto?url=CAESZgHEIkXXj6ng4GXrxfzFPmkM3fBsJ29g62i8QB10XPiIzzZkttO0Ag1vZ1RGiUGA1rfAkKjsguR3lU1fkdMFnl4vUHXS6stTIXMnBEGitrLWkDHuoxZ8MNj0UVOUubUxclZN69ZsVQ), [2] (/goto?url=CAESZAHEIkXXp5v-aZDhkKszycF5usQ0wuTV-02F3mnbaUtbmyD2XTuLzUyQVzVta7qwTANnW0TWjSCB1PxoMt-aVLTprR_Jv3vHgDLBPy3DGVOxz4dBouPIwK-LDCCs36UgAy5B61Q)
+The cleanest architecture pairs the MCP server with a startup --init-sql script so the LLM sees a single, pre-configured wide_events view rather than having to guess file paths or handle S3 credentials. [1] (/goto?url=CAESbQHEIkXXHXOF-kGPoK55rhag3Tl4LZtDBChEFCkTNuRHu3pZwFLXxtoQYK4pbYGZHjQ7l_p_takO-V-XGChrTxkUzbHf9LPVw5eh-zFoP7X88Mf8TIEx9AcXtjM1MlaZIDxXhkTAqFRA6z9ygZE)
+
+Step 1: Create a Portable Initialization Script (init.sql)
+
+Save an init.sql file that configures DuckDB’s S3/HTTP reader, pulls credentials from environment variables, and exposes your partitioned Parquet logs as a clean SQL view:
+sql
+-- init.sql
+INSTALL httpfs;
+LOAD httpfs;
+
+-- Optimize thread count for parallel S3 range requests
+SET threads = 16;
+
+-- Configure S3 / MinIO / R2 credentials dynamically from environment variables
+CREATE OR REPLACE SECRET obs_s3 (
+    TYPE s3,
+    KEY_ID getenv('S3_ACCESS_KEY'),
+    SECRET getenv('S3_SECRET_KEY'),
+    REGION getenv('S3_REGION'),
+    ENDPOINT getenv('S3_ENDPOINT'),
+    URL_STYLE getenv('S3_URL_STYLE'), -- Use 'path' for MinIO/local, 'vhost' for AWS S3
+    USE_SSL getenv('S3_USE_SSL')
+);
+
+-- Expose all Parquet partitions as a single, flat view for the LLM
+CREATE OR REPLACE VIEW wide_events AS
+SELECT * FROM read_parquet(
+    getenv('LOG_ROOT_PATH') || '/*/*/*/*/*.parquet',
+    hive_partitioning = true,
+    union_by_name = true
+);
+Use code with caution.
+(Tip: For a 100% offline/local setup without MinIO, simply omit the CREATE SECRET block and point LOG_ROOT_PATH to a local folder like /var/log/obs-parquet.)
+
+Step 2: Register the MCP Server in Your AI Client
+
+Ensure uv (which provides uvx) is installed on your machine, then add the server configuration to your client. [1] (/goto?url=CAESbQHEIkXXHXOF-kGPoK55rhag3Tl4LZtDBChEFCkTNuRHu3pZwFLXxtoQYK4pbYGZHjQ7l_p_takO-V-XGChrTxkUzbHf9LPVw5eh-zFoP7X88Mf8TIEx9AcXtjM1MlaZIDxXhkTAqFRA6z9ygZE), [2] (/goto?url=CAESZAHEIkXXp5v-aZDhkKszycF5usQ0wuTV-02F3mnbaUtbmyD2XTuLzUyQVzVta7qwTANnW0TWjSCB1PxoMt-aVLTprR_Jv3vHgDLBPy3DGVOxz4dBouPIwK-LDCCs36UgAy5B61Q)
+
+Option A: Claude Desktop / Cursor / VS Code (mcp.json)
+
+Add this block to your MCP configuration file (e.g., claude_desktop_config.json or .cursor/mcp.json): [1] (/goto?url=CAESfQHEIkXXaNvQDI34CuZmRlsrtQKPulHP4ObB-8BiapqYVFHyDhthk32eWS-DbbiURkJOpOrIYFX9gm8uxtVFKbayYtrosnCd7EvgKEwKAqXb4tIrGjS2DXFzoRQBGtp9YMx0bicjp9T_AgbkPcOIYUSe6M40iZnty5LgNxz4), [2] (/goto?url=CAESbQHEIkXXHXOF-kGPoK55rhag3Tl4LZtDBChEFCkTNuRHu3pZwFLXxtoQYK4pbYGZHjQ7l_p_takO-V-XGChrTxkUzbHf9LPVw5eh-zFoP7X88Mf8TIEx9AcXtjM1MlaZIDxXhkTAqFRA6z9ygZE)
+json
+{
+  "mcpServers": {
+    "obs-logs": {
+      "command": "uvx",
+      "args": [
+        "mcp-server-motherduck",
+        "--db-path", ":memory:",
+        "--read-write",
+        "--init-sql", "/absolute/path/to/init.sql",
+        "--query-timeout", "30"
+      ],
+      "env": {
+        "LOG_ROOT_PATH": "s3://prod-obs-logs",
+        "S3_ENDPOINT": "https://amazonaws.com",
+        "S3_REGION": "us-east-1",
+        "S3_URL_STYLE": "vhost",
+        "S3_USE_SSL": "true",
+        "S3_ACCESS_KEY": "YOUR_READONLY_ACCESS_KEY",
+        "S3_SECRET_KEY": "YOUR_READONLY_SECRET_KEY"
+      }
+    }
+  }
+}
+Use code with caution.
+(Note: --read-write is required when using :memory: so init.sql can create the wide_events view in memory; however, because your S3 credentials are read-only, the LLM cannot modify or delete your Parquet logs.) [1] (/goto?url=CAESZAHEIkXXp5v-aZDhkKszycF5usQ0wuTV-02F3mnbaUtbmyD2XTuLzUyQVzVta7qwTANnW0TWjSCB1PxoMt-aVLTprR_Jv3vHgDLBPy3DGVOxz4dBouPIwK-LDCCs36UgAy5B61Q)
+
+Option B: Claude Code (CLI)
+
+You can register the exact same setup via CLI: [1] (/goto?url=CAESbgHEIkXXBNZIirO419YeaVz9ETZZOStjQrgwRz9sXfX_jJCthG_HYceyWbYi6rBkglorHQAps-9YpMgyM1jtFyTx7IZPK0omw9NCzmZgsJtz6kbRoHShNnxhaitHmR8MO9FyTe3FxXt9GzwNtsjk), [2] (/goto?url=CAESbQHEIkXXHXOF-kGPoK55rhag3Tl4LZtDBChEFCkTNuRHu3pZwFLXxtoQYK4pbYGZHjQ7l_p_takO-V-XGChrTxkUzbHf9LPVw5eh-zFoP7X88Mf8TIEx9AcXtjM1MlaZIDxXhkTAqFRA6z9ygZE)
+bash
+claude mcp add --scope user obs-logs --transport stdio \
+  --env LOG_ROOT_PATH="s3://prod-obs-logs" \
+  --env S3_ENDPOINT="https://amazonaws.com" \
+  --env S3_REGION="us-east-1" \
+  --env S3_URL_STYLE="vhost" \
+  --env S3_USE_SSL="true" \
+  --env S3_ACCESS_KEY="YOUR_READONLY_KEY" \
+  --env S3_SECRET_KEY="YOUR_READONLY_SECRET" \
+  -- uvx mcp-server-motherduck --db-path :memory: --read-write --init-sql /absolute/path/to/init.sql --query-timeout 30
+Use code with caution.
+
+Step 3: Guardrails to Keep LLM Queries Fast and Cheap
+
+When an LLM explores a large S3 Parquet bucket for the first time, it might accidentally run SELECT * FROM wide_events without a WHERE clause on your partition keys—triggering a full bucket scan. Prevent this with three lightweight guardrails:
+1. Add a recent_events View in init.sql: Create a second view pre-filtered to the last 24 hours so the LLM defaults to scanning only today's files:sql
+CREATE OR REPLACE VIEW recent_events AS
+SELECT * FROM wide_events
+WHERE year = year(current_date)
+  AND month = month(current_date)
+  AND day >= day(current_date - INTERVAL 1 DAY);
+Use code with caution.
+2. Add a Project Rule (.cursorrules or CLAUDE.md): Include a two-line instruction in your repo:"When debugging production issues, query the recent_events view via the obs-logs MCP server. Always filter on year, month, day, and service first, and use GROUP BY aggregations before fetching raw rows."
+3. Use IAM Read-Only Scoped Credentials: Always give the MCP server an IAM key (or MinIO service account) with strictly s3:GetObject and s3:ListBucket permissions on the log bucket so queries remain side-effect free.
+
+What the Debugging Experience Looks Like
+
+Once connected, the MCP server exposes list_tables, list_columns, and execute_query to the LLM. You can ask in plain English: [1] (/goto?url=CAESbQHEIkXXHXOF-kGPoK55rhag3Tl4LZtDBChEFCkTNuRHu3pZwFLXxtoQYK4pbYGZHjQ7l_p_takO-V-XGChrTxkUzbHf9LPVw5eh-zFoP7X88Mf8TIEx9AcXtjM1MlaZIDxXhkTAqFRA6z9ygZE), [2] (/goto?url=CAESZAHEIkXXp5v-aZDhkKszycF5usQ0wuTV-02F3mnbaUtbmyD2XTuLzUyQVzVta7qwTANnW0TWjSCB1PxoMt-aVLTprR_Jv3vHgDLBPy3DGVOxz4dBouPIwK-LDCCs36UgAy5B61Q)
+"Check recent_events for any spike in 500 errors on the checkout service over the last two hours, group them by build_hash and error_type, and inspect one full trace for the top error."
+The LLM will automatically inspect the schema of recent_events, execute targeted SQL aggregations against S3 Parquet partitions, pull the exact offending trace_id, and cross-reference the error directly with your open codebase in the IDE.
+Would you like to see the matching Vector / OTel Collector config that flattens OTel attributes into this exact Parquet schema, or do you want to explore securing/locking down the DuckDB MCP server for shared team use?
+
+To make OpenTelemetry data effortless for DuckDB and LLMs to query in Parquet, use the "Promote Core Columns + Overflow JSON Bag" pattern.
+Instead of dumping raw, deeply nested OTLP arrays into Parquet (or flattening 300 arbitrary keys into top-level columns that cause schema conflicts), promote your 15–25 high-value attributes into strongly typed, snake_case top-level columns, and serialize everything else into a single attributes_json string column.
+
+Why This Hybrid Schema Wins for DuckDB & LLMs
+
+• Zero Type Collisions: Top-level columns are explicitly cast (INT64, DOUBLE, VARCHAR, TIMESTAMP), preventing Parquet batch failures when one service logs status_code: 200 and another logs "200".
+• Instant LLM SQL Queries: LLMs can write clean, standard SQL (SELECT service_name, status_code, duration_ms ...) without wrestling with nested OTel key/value structs.
+• Zero Data Loss: Any ad-hoc or newly added attributes (e.g., stripe_retry_count) still land safely in attributes_json, where DuckDB can extract them on the fly via attributes_json->>'$.stripe.retry_count'.
+
+Reference Implementation: Vector (vector.yaml)
+
+Vector is usually the cleanest collector for this because its native VRL (Vector Remap Language) engine lets you reshape, normalize dots to underscores, cast types, and write ZSTD-compressed Parquet in a single lightweight binary.
+yaml
+sources:
+  otel_in:
+    type: opentelemetry
+    grpc:
+      address: 0.0.0.0:4317
+    http:
+      address: 0.0.0.0:4318
+
+transforms:
+  flatten_wide_event:
+    type: remap
+    inputs:
+      - otel_in.logs
+      - otel_in.traces
+    source: |
+      # 1. Merge OTel resource, scope, and span/log attributes into one lookup map
+      raw_attrs = merge(
+        object(.resources) ?? {},
+        object(.attributes) ?? {},
+        deep: true
+      )
+
+      # 2. Build a clean, flat struct with explicit types for Parquet
+      clean = {}
+      clean.timestamp    = to_timestamp!(.timestamp ?? now())
+      clean.trace_id     = to_string(.trace_id) ?? ""
+      clean.span_id      = to_string(.span_id) ?? ""
+      clean.parent_id    = to_string(.parent_span_id) ?? ""
+      clean.event_name   = to_string(.name ?? .message) ?? "unknown"
+      clean.severity     = to_string(.severity_text) ?? "INFO"
+
+      # 3. Promote core OTel semantic conventions (converting dots to underscores)
+      clean.service_name = to_string(del(raw_attrs."service.name")) ?? "unknown"
+      clean.env          = to_string(del(raw_attrs."deployment.environment.name")) ?? "prod"
+      clean.build_hash   = to_string(del(raw_attrs."service.version")) ?? ""
+      clean.http_method  = to_string(del(raw_attrs."http.request.method")) ?? ""
+      clean.http_route   = to_string(del(raw_attrs."http.route")) ?? ""
+      clean.status_code  = to_int(del(raw_attrs."http.response.status_code")) ?? 0
+      clean.duration_ms  = to_float(del(raw_attrs."duration_ms")) ?? 0.0
+      clean.user_id      = to_string(del(raw_attrs."user.id")) ?? ""
+      clean.error_type   = to_string(del(raw_attrs."exception.type")) ?? ""
+      clean.error_msg    = to_string(del(raw_attrs."exception.message")) ?? ""
+
+      # 4. Pack all remaining dynamic attributes into a single JSON string column
+      clean.attributes_json = encode_json(raw_attrs)
+
+      # Replace the event payload with our flattened schema
+      . = clean
+
+sinks:
+  parquet_out:
+    type: aws_s3 # Works identically with AWS S3, Cloudflare R2, or local MinIO
+    inputs: ["flatten_wide_event"]
+    bucket: "${LOG_BUCKET:-obs-logs}"
+    endpoint: "${S3_ENDPOINT:-https://amazonaws.com}"
+    key_prefix: "service={{ service_name }}/year=%Y/month=%m/day=%d/hour=%H/"
+    encoding:
+      codec: parquet
+      parquet:
+        compression: zstd
+    batch:
+      max_bytes: 67108864 # 64MB batches
+      timeout_secs: 60
+Use code with caution.
+
+How This Looks When Queried in DuckDB (and by Your LLM)
+
+1. Fast Top-Level Filtering (Uses Parquet Column Pruning):sql
+SELECT service_name, http_route, status_code, duration_ms, error_msg
+FROM recent_events
+WHERE service_name = 'checkout'
+  AND status_code >= 500
+  AND year = 2026 AND month = 12 AND day = 16;
+Use code with caution.
+2. Ad-Hoc Inspection of Unpromoted Attributes (Zero Schema Changes Needed):
+If a developer added a brand-new payment.gateway attribute five minutes ago without updating vector.yaml, it automatically lands in attributes_json and is immediately queryable:sql
+SELECT 
+    attributes_json->>'$.payment.gateway' AS gateway,
+    count(*) AS failures
+FROM recent_events
+WHERE service_name = 'checkout' AND status_code >= 500
+GROUP BY ALL;
+Use code with caution.
+
+Three Practical Rules for Maintaining Your Flattened Schema
+
+• Always replace dots (.) with underscores (_) in top-level column names (http.route → http_route). Dotted column names require double-quoting in SQL ("http.route"), which trips up both humans and LLMs.
+• Keep del(...) in your VRL transform: Deleting promoted keys from raw_attrs ensures you don't pay twice to store service.name both as a top-level column and inside attributes_json.
+• Coerce nulls to safe defaults or explicit nullable types: Using to_int(...) ?? 0 or to_string(...) ?? "" guarantees every Parquet batch infers the exact same column data type, preventing union_by_name mismatches in DuckDB.
+Would you like a complete, runnable Docker Compose stack (App + Vector + MinIO + DuckDB MCP) to test this end-to-end locally, or do you want to see how to emit wide events cleanly from a specific language SDK (e.g., Python, Go, Node.js)?
+
+Here is a complete, runnable local Docker Compose stack using SeaweedFS (configured in zero-config mini S3 mode), Vector (flattening OTLP into ZSTD Parquet), a sample Python OTel traffic generator, and DuckDB (both CLI and MCP server).
+SeaweedFS's chrislusf/seaweedfs image runs an all-in-one S3-compatible server on port 8333 with auto-created buckets when given AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and S3_BUCKET environment variables—making it ideal for zero-boilerplate local testing. [1] (/goto?url=CAESXgHEIkXX0tT7wNPmv3QwDUCg4IyEJC6GCIFLuBmtALSA4EQ1VwD4BtiT1LG3N3zFSmR3z6vgWsG7cCfkx5Hxv1wHBUhfaSrazcsf69rzVqRzqVnztpu-3tabDmzw6dU)
+
+Directory Structure
+
+Create a fresh directory (obs-lakehouse/) with these five files:
+Hide Code
+Download diagram SVG
+ASCII
+obs-lakehouse/
+├── docker-compose.yml
+├── vector.yaml
+├── init.sql
+├── mcp.json
+└── app/
+    └── app.py
+Use code with caution.
+
+1. docker-compose.yml
+
+This spins up SeaweedFS (S3 object store), Vector (OTel collector + Parquet writer), a demo app emitting realistic wide events, and an interactive DuckDB CLI container for instant verification.
+yaml
+services:
+  # 1. S3-Compatible Object Storage (SeaweedFS in single-node mini mode)
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    ports:
+      - "8333:8333" # S3 API
+      - "9333:9333" # Master UI
+    environment:
+      AWS_ACCESS_KEY_ID: "admin"
+      AWS_SECRET_ACCESS_KEY: "secret123"
+      S3_BUCKET: "obs-logs"
+    volumes:
+      - seaweed_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8333/status || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # 2. OTel Collector & Parquet Batcher (Vector)
+  vector:
+    image: timberio/vector:0.44.0-alpine
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    ports:
+      - "4317:4317" # OTLP gRPC
+      - "4318:4318" # OTLP HTTP
+    environment:
+      AWS_ACCESS_KEY_ID: "admin"
+      AWS_SECRET_ACCESS_KEY: "secret123"
+      AWS_REGION: "us-east-1"
+      S3_ENDPOINT: "http://seaweedfs:8333"
+      LOG_BUCKET: "obs-logs"
+    volumes:
+      - ./vector.yaml:/etc/vector/vector.yaml:ro
+    command: ["--config", "/etc/vector/vector.yaml"]
+
+  # 3. Demo App emitting OTel Wide Events (Logs & Traces)
+  demo-app:
+    image: python:3.12-slim
+    depends_on:
+      - vector
+    volumes:
+      - ./app:/app
+    working_dir: /app
+    command: >
+      sh -c "pip install -q opentelemetry-api opentelemetry-sdk opentelemetry-exporter-otlp-proto-http &&
+             python app.py"
+
+  # 4. On-Demand DuckDB CLI (run via: docker compose run --rm duckdb)
+  duckdb:
+    image: duckdb/duckdb:latest
+    depends_on:
+      - seaweedfs
+    profiles: ["cli"]
+    environment:
+      S3_ACCESS_KEY: "admin"
+      S3_SECRET_KEY: "secret123"
+      S3_REGION: "us-east-1"
+      S3_ENDPOINT: "seaweedfs:8333"
+      S3_URL_STYLE: "path"
+      S3_USE_SSL: "false"
+      LOG_ROOT_PATH: "s3://obs-logs"
+    volumes:
+      - ./init.sql:/init.sql:ro
+    command: ["-init", "/init.sql"]
+
+volumes:
+  seaweed_data:
+Use code with caution.
+
+2. vector.yaml
+
+Notice batch.timeout_secs: 10 below—set low for local testing so you only wait 10 seconds to see Parquet files appear in SeaweedFS (bump this to 60 in production).
+yaml
+sources:
+  otel_in:
+    type: opentelemetry
+    grpc:
+      address: 0.0.0.0:4317
+    http:
+      address: 0.0.0.0:4318
+
+transforms:
+  flatten_wide_event:
+    type: remap
+    inputs:
+      - otel_in.logs
+      - otel_in.traces
+    source: |
+      raw_attrs = merge(
+        object(.resources) ?? {},
+        object(.attributes) ?? {},
+        deep: true
+      )
+
+      clean = {}
+      clean.timestamp    = to_timestamp!(.timestamp ?? now())
+      clean.trace_id     = to_string(.trace_id) ?? ""
+      clean.span_id      = to_string(.span_id) ?? ""
+      clean.event_name   = to_string(.name ?? .message) ?? "unknown"
+      clean.severity     = to_string(.severity_text) ?? "INFO"
+
+      # Promoted OTel semantic conventions
+      clean.service_name = to_string(del(raw_attrs."service.name")) ?? "unknown"
+      clean.env          = to_string(del(raw_attrs."deployment.environment.name")) ?? "local"
+      clean.build_hash   = to_string(del(raw_attrs."service.version")) ?? ""
+      clean.http_method  = to_string(del(raw_attrs."http.request.method")) ?? ""
+      clean.http_route   = to_string(del(raw_attrs."http.route")) ?? ""
+      clean.status_code  = to_int(del(raw_attrs."http.response.status_code")) ?? 0
+      clean.duration_ms  = to_float(del(raw_attrs."duration_ms")) ?? 0.0
+      clean.user_id      = to_string(del(raw_attrs."user.id")) ?? ""
+      clean.error_type   = to_string(del(raw_attrs."exception.type")) ?? ""
+      clean.error_msg    = to_string(del(raw_attrs."exception.message")) ?? ""
+
+      # Overflow JSON bag for all remaining unpromoted attributes
+      clean.attributes_json = encode_json(raw_attrs)
+      . = clean
+
+sinks:
+  seaweed_parquet:
+    type: aws_s3
+    inputs: ["flatten_wide_event"]
+    bucket: "${LOG_BUCKET}"
+    endpoint: "${S3_ENDPOINT}"
+    region: "${AWS_REGION}"
+    force_path_style: true
+    key_prefix: "service={{ service_name }}/year=%Y/month=%m/day=%d/hour=%H/"
+    encoding:
+      codec: parquet
+      parquet:
+        compression: zstd
+    batch:
+      max_bytes: 16777216 # 16MB
+      timeout_secs: 10    # Flushes every 10s for fast local testing
+Use code with caution.
+
+3. app/app.py
+
+A lightweight Python script emitting realistic wide events (including occasional 500 errors and unpromoted custom fields like payment.gateway) every second over OTLP HTTP.
+python
+import time
+import random
+from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+resource = Resource.create({
+    "service.name": "checkout-api",
+    "service.version": "git-8f92a1c",
+    "deployment.environment.name": "local",
+})
+
+provider = TracerProvider(resource=resource)
+exporter = OTLPSpanExporter(endpoint="http://vector:4318/v1/traces")
+provider.add_span_processor(BatchSpanProcessor(exporter))
+trace.set_tracer_provider(provider)
+tracer = trace.get_tracer(__name__)
+
+routes = ["/api/v1/checkout", "/api/v1/cart", "/api/v1/catalog"]
+gateways = ["stripe", "adyen", "paypal"]
+
+print("Emitting OTel wide events to Vector...")
+while True:
+    route = random.choice(routes)
+    is_error = route == "/api/v1/checkout" and random.random() < 0.25
+    status = 502 if is_error else 200
+    duration = round(random.uniform(450, 1800) if is_error else random.uniform(12, 95), 2)
+
+    with tracer.start_as_current_span("http.request") as span:
+        span.set_attributes({
+            "http.request.method": "POST" if "checkout" in route else "GET",
+            "http.route": route,
+            "http.response.status_code": status,
+            "duration_ms": duration,
+            "user.id": f"usr_{random.randint(1000, 1050)}",
+            # Unpromoted dynamic attributes -> automatically land in attributes_json
+            "payment.gateway": random.choice(gateways),
+            "cart.item_count": random.randint(1, 8),
+        })
+        if is_error:
+            span.set_attributes({
+                "exception.type": "UpstreamGatewayTimeout",
+                "exception.message": "Payment provider timed out after 1500ms",
+            })
+
+    time.sleep(0.5)
+Use code with caution.
+
+4. init.sql (Shared by CLI and LLM MCP Server)
+
+sql
+INSTALL httpfs;
+LOAD httpfs;
+
+CREATE OR REPLACE SECRET obs_s3 (
+    TYPE s3,
+    KEY_ID getenv('S3_ACCESS_KEY'),
+    SECRET getenv('S3_SECRET_KEY'),
+    REGION getenv('S3_REGION'),
+    ENDPOINT getenv('S3_ENDPOINT'),
+    URL_STYLE getenv('S3_URL_STYLE'),
+    USE_SSL getenv('S3_USE_SSL')
+);
+
+CREATE OR REPLACE VIEW wide_events AS
+SELECT * FROM read_parquet(
+    getenv('LOG_ROOT_PATH') || '/*/*/*/*/*.parquet',
+    hive_partitioning = true,
+    union_by_name = true
+);
+Use code with caution.
+
+5. mcp.json (Connect Your Local LLM Client)
+
+Point Claude Desktop, Cursor, or Claude Code to this file (updating /absolute/path/to/obs-lakehouse/init.sql):
+json
+{
+  "mcpServers": {
+    "obs-logs": {
+      "command": "uvx",
+      "args": [
+        "mcp-server-motherduck",
+        "--db-path", ":memory:",
+        "--read-write",
+        "--init-sql", "/absolute/path/to/obs-lakehouse/init.sql",
+        "--query-timeout", "30"
+      ],
+      "env": {
+        "LOG_ROOT_PATH": "s3://obs-logs",
+        "S3_ENDPOINT": "localhost:8333",
+        "S3_REGION": "us-east-1",
+        "S3_URL_STYLE": "path",
+        "S3_USE_SSL": "false",
+        "S3_ACCESS_KEY": "admin",
+        "S3_SECRET_KEY": "secret123"
+      }
+    }
+  }
+}
+Use code with caution.
+(Note: Inside Docker, Vector and the DuckDB CLI talk to seaweedfs:8333, while your host-side LLM MCP server talks to localhost:8333—both hit the exact same SeaweedFS S3 endpoint.) [1] (/goto?url=CAESXgHEIkXX0tT7wNPmv3QwDUCg4IyEJC6GCIFLuBmtALSA4EQ1VwD4BtiT1LG3N3zFSmR3z6vgWsG7cCfkx5Hxv1wHBUhfaSrazcsf69rzVqRzqVnztpu-3tabDmzw6dU)
+
+Running & Testing End-to-End
+
+1. Start the pipeline:bash
+docker compose up -d
+Use code with caution.
+2. Wait ~15 seconds for demo-app to emit events and vector to flush its first ZSTD Parquet batch to SeaweedFS.
+3. Verify via DuckDB CLI:bash
+docker compose run --rm duckdb
+Use code with caution.
+Inside the DuckDB prompt, query both promoted columns and dynamic JSON attributes:sql
+SELECT 
+    http_route,
+    status_code,
+    attributes_json->>'$.payment.gateway' AS gateway,
+    count(*) AS events,
+    round(avg(duration_ms), 1) AS avg_ms
+FROM wide_events
+GROUP BY ALL
+ORDER BY events DESC;
+Use code with caution.
+4. Test with your LLM: Open Claude Code or Cursor with mcp.json enabled and ask:"Query wide_events via obs-logs to diagnose why checkout-api is returning 502 errors and which payment gateway is affected most."
+Would you like to add a background Parquet compaction cron container (to merge small 10-second test batches into larger files automatically) or see how to swap RustFS in place of SeaweedFS?
+
+The Vector + SeaweedFS + Raw Hive-Partitioned Parquet stack we just built is a great open-source, self-hosted DuckDB lakehouse, but it is not the most "MotherDuck-like" architecture.
+MotherDuck’s core philosophy isn't just "DuckDB reading raw S3 folders." Instead, MotherDuck is built around three distinct architectural primitives that solve the exact pain points of raw S3 Parquet files (small files, metadata scanning, egress bandwidth, and multi-user concurrency):
+1. DuckLake (SQL Catalog + Parquet Storage + Data Inlining)
+2. Dual Execution (Hybrid Local/Cloud Query Splitting)
+3. Hypertenancy ("Ducklings") & Native Scheduled Flights / Dives [1] (/goto?url=CAESegHEIkXXpq0WZs-swIsYwmPldsQGN6ri1gAFPUbf07YlBfqRGEn2hAOAgWfIyBe1iZTUrX1bO2Wr75puD2GbwtCR3zmvpz1wK1rxLY79ZreNQKPRLlY37l8Q7Txv_VzsQevx7LSLzI5J2C6niOdOhZoQLY6Ev2ORNbTW), [2] (/goto?url=CAESZAHEIkXX6zKe9vCYaSkUUrTPZIAORCNfBmoIl1r0FlEE_y8p2pjCWZUnX2Bnxlt9hrcpIKyrIK7q4TV-8u9EnkST7RN42nHks0U24ryNUiWkCcYqk5RXspqwcvIUCuAyMeUSuac), [3] (/goto?url=CAESdAHEIkXXEogvsGC2UehVhk4tiwkyu4UXRVFEMYs8M3Qhch6_8fAuC2-BRVUcKacUrm3tvMbuDrB8zuw8W1tn3_5I3HGwOjJ9LbI1dNTwUU7iz5w0ZBOiUkhl8UvC1rQz2tymWaod_PlZV9E9tksPGNbB5M-Y), [4] (/goto?url=CAESewHEIkXXbPHGYsQTLC_2ma8c4xCKJnDFZlyXffFCzYw8ymIhXKsOmJYf4fT7jiD0rJMAI0L8EfRyNs1DEI1Xdg1thDNOiH_jRMCM0hBLrJ5cKje5GYX-6AG0O5KL0cLf6R2SdZQx6OEU8BnXYuuRzdIEPyxIdhHPGqq25A)
+
+How Your Current Stack Differs from a True "MotherDuck" Stack
+
+
+Layer	Your Current DIY Stack	Most "MotherDuck-Like" Stack	Why MotherDuck Does It Differently
+Table Format & Metadata	Raw Hive-Partitioned Parquet (s3://bucket/year=.../*.parquet) scanned via read_parquet() globbing.	DuckLake (Parquet files on S3 + a transactional SQL metadata catalog).	Globbing thousands of S3 paths on every query is slow. DuckLake tracks file pointers, min/max column stats, and snapshots inside a fast SQL catalog so queries skip S3 LIST operations entirely.
+Small / Streaming Writes	Collector Batching (Vector holds logs in memory/disk for 10–60s before flushing a Parquet file).	DuckLake Data Inlining (or micro-batching via dlt / Kafka into DuckLake).	DuckLake automatically routes small, frequent inserts (<1,000 rows) directly into a catalog table ("inlining") so they are instantly queryable with zero latency, then asynchronously flushes them into properly sized Parquet files later.
+Where Compute Runs	100% Client-Side (Your local DuckDB process downloads Parquet bytes over the network from S3/SeaweedFS).	Dual Execution (Local DuckDB + Cloud "Duckling" compute).	Pulling 50GB of S3 Parquet files to a laptop or MCP server is slow and incurs egress fees. With Dual Execution, MotherDuck scans S3 in the cloud right next to the bucket and only streams the tiny aggregated result (or joins it with a local CSV/file on your laptop).
+Compaction & Maintenance	External Cron / Lambda running COPY scripts manually.	MotherDuck Flights (built-in serverless scheduled SQL/Python jobs) + CALL ducklake_compact().	Maintenance, compaction, and time-travel snapshot expiration are native scheduled jobs inside the platform.
+Dashboards & AI	External Grafana + local mcp-server-motherduck pointing to :memory:.	MotherDuck Dives (live SQL-powered dashboards) + Hosted/Local MCP connected to md:.	Every user or AI agent gets an isolated, warm-standby compute instance ("Duckling") that spins up in ~100ms without competing for RAM or CPU.
+
+
+What the Closest "MotherDuck-Native" Stack Looks Like
+
+If you want to build this using what MotherDuck directly provides (while keeping the exact same Cloud / Hybrid / Local portability), the architecture simplifies dramatically:
+Hide Code
+Download diagram SVG
+ASCII
+[App / OTel SDK] ──> [Vector / dlt] ──(Inserts / Parquet)──> [MotherDuck (DuckLake + S3)]
+                                                                       ▲
+                                                                       │ (Dual Execution: md:)
+                                                         [Local DuckDB / MCP / Dives UI]
+Use code with caution.
+
+1. Storage & Table Layer: Managed or BYO-Bucket DuckLake
+
+Instead of writing raw Hive paths and relying on union_by_name=true, you define a DuckLake database in MotherDuck (either using MotherDuck's managed storage or pointing to your own S3/R2 bucket): [1] (/goto?url=CAESYAHEIkXXNyAh7wTeR9nyLVnLB-robBbNAI9QPF2MhpWPIdZAasmk3gBoz9PGZ3OuhKDKjdN36iO8gDWeeoXkFtSTTXUkbg6qiYqvfis-dhcDgkPGVe9ylRCV98dg-kUf5g)
+sql
+CREATE DATABASE obs_lake (TYPE DUCKLAKE, DATA_PATH 's3://my-obs-bucket/');
+Use code with caution.
+• Why it's better for logs: You get ACID transactions, automatic schema evolution without union_by_name overhead, time-travel debugging (AT (VERSION => ...)), and Data Inlining so recent error logs are queryable immediately without waiting 60 seconds for a Parquet flush. [1] (/goto?url=CAESaQHEIkXXjNeiqqZX3AqmmqkZmqpZqtnCQANMDEzXHcQCUdWx5BAf8pOdS03TtalOdj6jL43STq00uy7sqqOQtQWF32CpHcZTBQDiItdl8hpSyMq1ZB7ctvWGuuEeh3ukL2AzhWf8_6AWAw), [2] (/goto?url=CAESdAHEIkXXEogvsGC2UehVhk4tiwkyu4UXRVFEMYs8M3Qhch6_8fAuC2-BRVUcKacUrm3tvMbuDrB8zuw8W1tn3_5I3HGwOjJ9LbI1dNTwUU7iz5w0ZBOiUkhl8UvC1rQz2tymWaod_PlZV9E9tksPGNbB5M-Y)
+
+2. Query & AI Layer: md: Connection String (Dual Execution)
+
+Instead of configuring httpfs secrets and S3 endpoints in an init.sql file, your local DuckDB CLI, Python scripts, and MCP server simply connect to md:obs_lake: [1] (/goto?url=CAEScAHEIkXXvpi3SR90fYVmmmH_VAq9xWg-Vu1-YtsimrClyjrutz8L-yLUcf_y96TfnZq2A8KTC0zqNQZvv4YQr2YNBTdEyZLPJPSB7AuR6otsX703R9Pi5XleLQZbuJ_G5a4GdRzIy9yGJxGx2LQogqc), [2] (/goto?url=CAESewHEIkXXbPHGYsQTLC_2ma8c4xCKJnDFZlyXffFCzYw8ymIhXKsOmJYf4fT7jiD0rJMAI0L8EfRyNs1DEI1Xdg1thDNOiH_jRMCM0hBLrJ5cKje5GYX-6AG0O5KL0cLf6R2SdZQx6OEU8BnXYuuRzdIEPyxIdhHPGqq25A)
+• Cloud + Local Hybrid Power: If you are debugging locally and have a suspicious_users.csv file on your laptop, you can run a single SQL query joining your local CSV against 10TB of obs_lake.wide_events in S3. MotherDuck's Dual Execution planner uploads only your tiny local CSV to a cloud Duckling, executes the heavy join next to S3, and returns the answer in seconds. [1] (/goto?url=CAESbAHEIkXXrvCVGxOGhVTPNsEWXSVo_IEMYGa52RtG2C4_cWge9eKfjtJfk0pHnzO20O7aQTLSv0q1R7QaYJN2cWpGhy4K80IHfYzDamjb88BmpQPPnU36IqgAoKP1ANQdV6lKEy_CBEgLFqUxYw), [2] (/goto?url=CAESYgHEIkXX6BDo_MBy3IeUtUbb5vCM6fhAEJ4-Q7-THr43p2sS6WW3xmsuOau0Kd7UbaCEXOhPYrTvvPmfqrAvqMHmampLfk7ALxs8-efGvQrxHt2dknhBJ1poQcJnw41fmqVN)
+• MCP Server Integration: You point mcp-server-motherduck directly at --db-path md:obs_lake with a MOTHERDUCK_TOKEN (using a Read Scaling token so the LLM gets its own isolated Duckling replica and never slows down ingestion). [1] (/goto?url=CAESpQEBxCJF1-Rctlnj26DDG_6X1tzicxDIxkR_9XLdwV2Ic1lmKHNM2h5H44aJv1V7Sxp3DmU-eoJ5k_KIRrtktlrY4IydHhdPNTiH5Cs9ggaLj-bVj2_kj9cW-bpI20Vahbwr5mZ1WqvVT7m60ykVFxUuwZm9yl0a7SbhxwVA_ZAKQVplmFKdMo_khluc0dy0i1yLLAvDRhdoHbm10iBn4O2kS9EbTHo), [2] (/goto?url=CAESewHEIkXXbPHGYsQTLC_2ma8c4xCKJnDFZlyXffFCzYw8ymIhXKsOmJYf4fT7jiD0rJMAI0L8EfRyNs1DEI1Xdg1thDNOiH_jRMCM0hBLrJ5cKje5GYX-6AG0O5KL0cLf6R2SdZQx6OEU8BnXYuuRzdIEPyxIdhHPGqq25A)
+
+3. Local / Offline Parity: Open-Source DuckLake
+
+If you still need 100% air-gapped / offline local testing without touching MotherDuck's cloud, DuckLake is an open specification built into open-source DuckDB. Locally, you can run the exact same ATTACH 'ducklake:local_catalog.duckdb' (DATA_PATH './local_parquet/') syntax—meaning your table definitions, SQL queries, and CALL ducklake_add_data_files(...) pipelines remain identical between offline laptops and MotherDuck cloud. [1] (/goto?url=CAESdAHEIkXXEogvsGC2UehVhk4tiwkyu4UXRVFEMYs8M3Qhch6_8fAuC2-BRVUcKacUrm3tvMbuDrB8zuw8W1tn3_5I3HGwOjJ9LbI1dNTwUU7iz5w0ZBOiUkhl8UvC1rQz2tymWaod_PlZV9E9tksPGNbB5M-Y), [2] (/goto?url=CAESZAHEIkXX6zKe9vCYaSkUUrTPZIAORCNfBmoIl1r0FlEE_y8p2pjCWZUnX2Bnxlt9hrcpIKyrIK7q4TV-8u9EnkST7RN42nHks0U24ryNUiWkCcYqk5RXspqwcvIUCuAyMeUSuac), [3] (/goto?url=CAESaQHEIkXXjNeiqqZX3AqmmqkZmqpZqtnCQANMDEzXHcQCUdWx5BAf8pOdS03TtalOdj6jL43STq00uy7sqqOQtQWF32CpHcZTBQDiItdl8hpSyMq1ZB7ctvWGuuEeh3ukL2AzhWf8_6AWAw)
+
+Summary: Which Should You Choose?
+
+• Stick with your current DIY stack (Vector + SeaweedFS/S3 + Raw Parquet) if you want 100% self-hosted infrastructure with zero external SaaS dependencies, no external metadata database to maintain, and low-to-moderate query concurrency.
+• Adopt the MotherDuck + DuckLake stack if you want instant queryability on streaming logs (via inlining), zero-maintenance compaction, cloud-side compute so your laptop/LLM doesn't download gigabytes of Parquet over S3, and multi-user isolation for a whole engineering team. [1] (/goto?url=CAESdgHEIkXXLLOvFQSuCm8dIXQQFx4Zl0OeTIJtstyK7_jPFkR36Fc9rdU8Xja_QNSgR_U6nBMOb9QEjGTUO0DNjNvZpy_bpPIqW-2-N7ERKvZ2uVjcn3xQhV984m4zD7kkx5mlk17oLuQtAX24YPyZDSShewWwdas), [2] (/goto?url=CAESewHEIkXXbPHGYsQTLC_2ma8c4xCKJnDFZlyXffFCzYw8ymIhXKsOmJYf4fT7jiD0rJMAI0L8EfRyNs1DEI1Xdg1thDNOiH_jRMCM0hBLrJ5cKje5GYX-6AG0O5KL0cLf6R2SdZQx6OEU8BnXYuuRzdIEPyxIdhHPGqq25A), [3] (/goto?url=CAESdAHEIkXXEogvsGC2UehVhk4tiwkyu4UXRVFEMYs8M3Qhch6_8fAuC2-BRVUcKacUrm3tvMbuDrB8zuw8W1tn3_5I3HGwOjJ9LbI1dNTwUU7iz5w0ZBOiUkhl8UvC1rQz2tymWaod_PlZV9E9tksPGNbB5M-Y), [4] (/goto?url=CAESYgHEIkXX6BDo_MBy3IeUtUbb5vCM6fhAEJ4-Q7-THr43p2sS6WW3xmsuOau0Kd7UbaCEXOhPYrTvvPmfqrAvqMHmampLfk7ALxs8-efGvQrxHt2dknhBJ1poQcJnw41fmqVN)
+Would you like to see how to swap the Docker Compose setup to use DuckLake (either locally with open-source DuckLake or connected to MotherDuck's free tier) so you can compare the query speed and compaction workflow?
+
+To fully upgrade the stack to DuckLake, we replace raw read_parquet() globbing with a transactional SQL metadata catalog backed by Parquet files on SeaweedFS (S3).
+Because Vector does not yet have a native DuckLake catalog writer sink, there are two clean ways to bridge Vector into DuckLake. The most MotherDuck-like pattern uses Data Inlining + Zero-Copy Registration:
+1. Multi-Writer Catalog (PostgreSQL): Since both the ingestion pipeline and your LLM MCP server need concurrent read/write access to the DuckLake catalog, we use a lightweight Postgres container as the DuckLake metadata catalog (just like MotherDuck uses a managed SQL catalog under the hood).
+2. Staging + DuckLake Registration (ducklake_add_data_files): Vector flattens OTel events and writes ZSTD Parquet files to s3://obs-logs/staging/. A lightweight Lakehouse Maintainer worker polls for new Parquet files, registers them into DuckLake with CALL ducklake_add_data_files(...) (zero data copying—it simply records the file's pointer and min/max stats in the catalog), and periodically runs CALL ducklake_merge_adjacent_files(...) to compact small batches.
+3. Instant Single-Event Inserts (Data Inlining): Your apps or Python scripts can also INSERT INTO obs_lake.wide_events directly; DuckLake’s Data Inlining stores small bursts (<100 rows) straight inside the catalog for zero-latency visibility before flushing them to Parquet.
+
+Updated Directory Structure
+
+Hide Code
+Download diagram SVG
+ASCII
+obs-lakehouse/
+├── docker-compose.yml
+├── vector.yaml
+├── init.sql
+├── mcp.json
+├── maintainer.py
+└── app/
+    └── app.py
+Use code with caution.
+
+1. docker-compose.yml
+
+Adds Postgres (the concurrent DuckLake metadata catalog) and lake-maintainer (registers Vector's Parquet batches into DuckLake and runs compaction).
+yaml
+services:
+  # 1. S3-Compatible Object Storage (SeaweedFS)
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    ports:
+      - "8333:8333"
+      - "9333:9333"
+    environment:
+      AWS_ACCESS_KEY_ID: "admin"
+      AWS_SECRET_ACCESS_KEY: "secret123"
+      S3_BUCKET: "obs-logs"
+    volumes:
+      - seaweed_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8333/status || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # 2. Transactional DuckLake Metadata Catalog (Postgres)
+  catalog-db:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: "ducklake"
+      POSTGRES_PASSWORD: "ducklake_secret"
+      POSTGRES_DB: "obs_catalog"
+    volumes:
+      - pg_catalog_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ducklake -d obs_catalog"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # 3. OTel Collector & Parquet Writer (Vector -> S3 staging/)
+  vector:
+    image: timberio/vector:0.44.0-alpine
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    environment:
+      AWS_ACCESS_KEY_ID: "admin"
+      AWS_SECRET_ACCESS_KEY: "secret123"
+      AWS_REGION: "us-east-1"
+      S3_ENDPOINT: "http://seaweedfs:8333"
+      LOG_BUCKET: "obs-logs"
+    volumes:
+      - ./vector.yaml:/etc/vector/vector.yaml:ro
+    command: ["--config", "/etc/vector/vector.yaml"]
+
+  # 4. DuckLake Maintainer (Registers staged Parquet into DuckLake + Compacts)
+  lake-maintainer:
+    image: python:3.12-slim
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+      catalog-db:
+        condition: service_healthy
+    environment:
+      S3_ACCESS_KEY: "admin"
+      S3_SECRET_KEY: "secret123"
+      S3_REGION: "us-east-1"
+      S3_ENDPOINT: "seaweedfs:8333"
+      S3_URL_STYLE: "path"
+      S3_USE_SSL: "false"
+      PG_HOST: "catalog-db"
+      PG_PORT: "5432"
+      PG_USER: "ducklake"
+      PG_PASSWORD: "ducklake_secret"
+      PG_DB: "obs_catalog"
+      LAKE_DATA_PATH: "s3://obs-logs/ducklake/"
+    volumes:
+      - ./init.sql:/init.sql:ro
+      - ./maintainer.py:/app/maintainer.py:ro
+    working_dir: /app
+    command: >
+      sh -c "pip install -q duckdb && python maintainer.py"
+
+  # 5. Demo App emitting OTel Wide Events
+  demo-app:
+    image: python:3.12-slim
+    depends_on:
+      - vector
+    volumes:
+      - ./app:/app
+    working_dir: /app
+    command: >
+      sh -c "pip install -q opentelemetry-api opentelemetry-sdk opentelemetry-exporter-otlp-proto-http &&
+             python app.py"
+
+  # 6. On-Demand DuckDB CLI (run via: docker compose run --rm duckdb)
+  duckdb:
+    image: duckdb/duckdb:latest
+    depends_on:
+      - seaweedfs
+      - catalog-db
+    profiles: ["cli"]
+    environment:
+      S3_ACCESS_KEY: "admin"
+      S3_SECRET_KEY: "secret123"
+      S3_REGION: "us-east-1"
+      S3_ENDPOINT: "seaweedfs:8333"
+      S3_URL_STYLE: "path"
+      S3_USE_SSL: "false"
+      PG_HOST: "catalog-db"
+      PG_PORT: "5432"
+      PG_USER: "ducklake"
+      PG_PASSWORD: "ducklake_secret"
+      PG_DB: "obs_catalog"
+      LAKE_DATA_PATH: "s3://obs-logs/ducklake/"
+    volumes:
+      - ./init.sql:/init.sql:ro
+    command: ["-init", "/init.sql"]
+
+volumes:
+  seaweed_data:
+  pg_catalog_data:
+Use code with caution.
+
+2. vector.yaml
+
+Only one change from before: Vector writes its flattened Parquet batches to staging/ inside obs-logs so DuckLake can cleanly track and adopt them without colliding with DuckLake-managed files in ducklake/.
+yaml
+sources:
+  otel_in:
+    type: opentelemetry
+    grpc:
+      address: 0.0.0.0:4317
+    http:
+      address: 0.0.0.0:4318
+
+transforms:
+  flatten_wide_event:
+    type: remap
+    inputs:
+      - otel_in.logs
+      - otel_in.traces
+    source: |
+      raw_attrs = merge(
+        object(.resources) ?? {},
+        object(.attributes) ?? {},
+        deep: true
+      )
+
+      clean = {}
+      clean.timestamp    = to_timestamp!(.timestamp ?? now())
+      clean.trace_id     = to_string(.trace_id) ?? ""
+      clean.span_id      = to_string(.span_id) ?? ""
+      clean.event_name   = to_string(.name ?? .message) ?? "unknown"
+      clean.severity     = to_string(.severity_text) ?? "INFO"
+
+      clean.service_name = to_string(del(raw_attrs."service.name")) ?? "unknown"
+      clean.env          = to_string(del(raw_attrs."deployment.environment.name")) ?? "local"
+      clean.build_hash   = to_string(del(raw_attrs."service.version")) ?? ""
+      clean.http_method  = to_string(del(raw_attrs."http.request.method")) ?? ""
+      clean.http_route   = to_string(del(raw_attrs."http.route")) ?? ""
+      clean.status_code  = to_int(del(raw_attrs."http.response.status_code")) ?? 0
+      clean.duration_ms  = to_float(del(raw_attrs."duration_ms")) ?? 0.0
+      clean.user_id      = to_string(del(raw_attrs."user.id")) ?? ""
+      clean.error_type   = to_string(del(raw_attrs."exception.type")) ?? ""
+      clean.error_msg    = to_string(del(raw_attrs."exception.message")) ?? ""
+
+      clean.attributes_json = encode_json(raw_attrs)
+      . = clean
+
+sinks:
+  seaweed_parquet:
+    type: aws_s3
+    inputs: ["flatten_wide_event"]
+    bucket: "${LOG_BUCKET}"
+    endpoint: "${S3_ENDPOINT}"
+    region: "${AWS_REGION}"
+    force_path_style: true
+    key_prefix: "staging/service={{ service_name }}/year=%Y/month=%m/day=%d/hour=%H/"
+    encoding:
+      codec: parquet
+      parquet:
+        compression: zstd
+    batch:
+      max_bytes: 16777216
+      timeout_secs: 10
+Use code with caution.
+
+3. init.sql (Attaches DuckLake + Configures Data Inlining)
+
+This single initialization script attaches the DuckLake catalog (obs_lake), initializes the wide_events table with Data Inlining enabled (data_inlining_row_limit = 100), and works identically across CLI, maintainer.py, and your LLM MCP server.
+sql
+INSTALL httpfs; LOAD httpfs;
+INSTALL postgres; LOAD postgres;
+INSTALL ducklake; LOAD ducklake;
+
+-- 1. S3 / SeaweedFS Storage Secret
+CREATE OR REPLACE SECRET obs_s3 (
+    TYPE s3,
+    KEY_ID getenv('S3_ACCESS_KEY'),
+    SECRET getenv('S3_SECRET_KEY'),
+    REGION getenv('S3_REGION'),
+    ENDPOINT getenv('S3_ENDPOINT'),
+    URL_STYLE getenv('S3_URL_STYLE'),
+    USE_SSL getenv('S3_USE_SSL')
+);
+
+-- 2. Postgres Metadata Catalog Secret
+CREATE OR REPLACE SECRET obs_pg (
+    TYPE postgres,
+    HOST getenv('PG_HOST'),
+    PORT getenv('PG_PORT')::INT,
+    USER getenv('PG_USER'),
+    PASSWORD getenv('PG_PASSWORD'),
+    DATABASE getenv('PG_DB')
+);
+
+-- 3. DuckLake Secret combining Postgres Catalog + S3 Data Path
+CREATE OR REPLACE SECRET obs_lake_secret (
+    TYPE ducklake,
+    METADATA_PATH '',
+    DATA_PATH getenv('LAKE_DATA_PATH'),
+    METADATA_PARAMETERS MAP {'TYPE': 'postgres', 'SECRET': 'obs_pg'}
+);
+
+-- 4. Attach DuckLake as our primary database
+ATTACH 'ducklake:obs_lake_secret' AS obs_lake;
+USE obs_lake;
+
+-- 5. Create the wide_events table with Data Inlining enabled for instant small inserts
+CREATE TABLE IF NOT EXISTS wide_events (
+    timestamp       TIMESTAMPTZ,
+    trace_id        VARCHAR,
+    span_id         VARCHAR,
+    event_name      VARCHAR,
+    severity        VARCHAR,
+    service_name    VARCHAR,
+    env             VARCHAR,
+    build_hash      VARCHAR,
+    http_method     VARCHAR,
+    http_route      VARCHAR,
+    status_code     BIGINT,
+    duration_ms     DOUBLE,
+    user_id         VARCHAR,
+    error_type      VARCHAR,
+    error_msg       VARCHAR,
+    attributes_json VARCHAR
+);
+
+CALL obs_lake.set_option('data_inlining_row_limit', 100, table_name => 'wide_events');
+Use code with caution.
+
+4. maintainer.py (Zero-Copy Registration & Compaction Loop)
+
+This lightweight background worker watches s3://obs-logs/staging/ for newly flushed Vector Parquet files, registers them into obs_lake.wide_events via ducklake_add_data_files() without copying bytes, and periodically merges small files into optimized Parquet blocks. [1] (/goto?url=CAESeAHEIkXXJouLx61-8Nmy49skyWg9aBrWlN45tFTDb0MvaWMG0v8D0TjAPNLn55WchiYWyQ2ZiTor8Uw650o75B2OBPF-3PveVanGeucl7hq7-lOXWPI1T6WYMf9qerY4ddEBo7U2lfZBgtxrEnLQoP02TdlutvKSyA)
+python
+import time
+import duckdb
+
+con = duckdb.connect(":memory:")
+with open("/init.sql") as f:
+    con.execute(f.read())
+
+registered_files = set()
+last_compaction = time.time()
+
+print("DuckLake maintainer started. Watching s3://obs-logs/staging/...")
+while True:
+    try:
+        # 1. List staged Parquet files written by Vector
+        staged = con.execute("""
+            SELECT file FROM glob('s3://obs-logs/staging/**/*.parquet')
+        """).fetchall()
+
+        new_files = [row[0] for row in staged if row[0] not in registered_files]
+
+        for fpath in new_files:
+            # Zero-copy registration into DuckLake metadata catalog
+            con.execute(f"""
+                CALL ducklake_add_data_files(
+                    'obs_lake',
+                    'wide_events',
+                    '{fpath}',
+                    allow_missing => true,
+                    ignore_extra_columns => true
+                );
+            """)
+            registered_files.add(fpath)
+            print(f"Registered into DuckLake: {fpath}")
+
+        # 2. Every 60s, flush inlined rows and compact small Parquet files
+        if time.time() - last_compaction > 60:
+            con.execute("CALL ducklake_flush_inlined_data('obs_lake');")
+            con.execute("CALL ducklake_merge_adjacent_files('obs_lake', 'wide_events');")
+            last_compaction = time.time()
+            print("Compacted adjacent Parquet files & flushed inlined rows.")
+
+    except Exception as e:
+        print(f"Maintainer loop error: {e}")
+
+    time.sleep(5)
+Use code with caution.
+
+5. mcp.json (Connect Your LLM to DuckLake)
+
+Update your MCP configuration so your AI assistant queries the live DuckLake catalog directly (including time-travel snapshots and metadata functions):
+json
+{
+  "mcpServers": {
+    "obs-lake": {
+      "command": "uvx",
+      "args": [
+        "mcp-server-motherduck",
+        "--db-path", ":memory:",
+        "--read-write",
+        "--init-sql", "/absolute/path/to/obs-lakehouse/init.sql",
+        "--query-timeout", "30"
+      ],
+      "env": {
+        "S3_ENDPOINT": "localhost:8333",
+        "S3_REGION": "us-east-1",
+        "S3_URL_STYLE": "path",
+        "S3_USE_SSL": "false",
+        "S3_ACCESS_KEY": "admin",
+        "S3_SECRET_KEY": "secret123",
+        "PG_HOST": "localhost",
+        "PG_PORT": "5432",
+        "PG_USER": "ducklake",
+        "PG_PASSWORD": "ducklake_secret",
+        "PG_DB": "obs_catalog",
+        "LAKE_DATA_PATH": "s3://obs-logs/ducklake/"
+      }
+    }
+  }
+}
+Use code with caution.
+(Keep app/app.py identical to the previous version.)
+
+Testing the New DuckLake Superpowers
+
+1. Bring up the stack:bash
+docker compose up -d
+Use code with caution.
+2. Open the DuckDB CLI attached to obs_lake:bash
+docker compose run --rm duckdb
+Use code with caution.
+3. Run DuckLake-native queries (Impossible with raw S3 Parquet):
+	• Check transactional snapshots:sql
+SELECT * FROM obs_lake.snapshots();
+Use code with caution.
+	• Time-travel debugging (query logs before a simulated bad deploy):sql
+SELECT count(*) FROM wide_events AT (VERSION => 2);
+Use code with caution.
+	• Zero-latency direct insert (uses Data Inlining straight into Postgres, immediately visible without waiting for Vector):sql
+INSERT INTO wide_events (timestamp, service_name, status_code, error_type, error_msg)
+VALUES (now(), 'auth-service', 503, 'ManualAlert', 'Simulated immediate event');
+
+SELECT * FROM wide_events WHERE service_name = 'auth-service';
+Use code with caution.
+	• Inspect physical Parquet files & row counts tracked by the catalog:sql
+SELECT * FROM ducklake_table_info('obs_lake');
+Use code with caution.
+
+Moving to MotherDuck Cloud Later
+
+When you are ready to move from this local Docker setup to MotherDuck, you delete catalog-db, seaweedfs, and init.sql completely:
+1. Run CREATE DATABASE obs_lake (TYPE DUCKLAKE, DATA_PATH 's3://your-prod-bucket/'); once in MotherDuck.
+2. Point mcp-server-motherduck to --db-path md:obs_lake with your MOTHERDUCK_TOKEN.
+3. Every single SQL query, time-travel command, and LLM prompt remains 100% unchanged.
+Would you like to add automated snapshot expiration (ducklake_expire_snapshots) and orphaned staging file cleanup to maintainer.py so disk usage stays bounded over time?
+
+Replacing Vector with dlt (data load tool) makes this stack dramatically simpler and even closer to an official MotherDuck reference architecture—because dlt has native destinations for both DuckLake (dlt.destinations.ducklake) and MotherDuck (dlt.destinations.motherduck).
+With dlt, you eliminate both vector.yaml and maintainer.py. Instead of staging files in S3 and polling to register them, dlt acts as a lightweight OTLP HTTP receiver that flattens incoming OpenTelemetry payloads in Python, infers/evolves schemas automatically, and writes directly into DuckLake (and later straight to MotherDuck by changing one destination string).
+
+Updated Directory Structure
+
+Hide Code
+Download diagram SVG
+ASCII
+obs-lakehouse/
+├── docker-compose.yml
+├── otel_dlt_receiver.py
+├── init.sql
+├── mcp.json
+└── app/
+    └── app.py
+Use code with caution.
+
+1. docker-compose.yml
+
+Notice how much cleaner this is: vector and lake-maintainer collapse into a single otel-ingestor service running dlt.
+yaml
+services:
+  # 1. S3-Compatible Object Storage (SeaweedFS)
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    ports:
+      - "8333:8333"
+      - "9333:9333"
+    environment:
+      AWS_ACCESS_KEY_ID: "admin"
+      AWS_SECRET_ACCESS_KEY: "secret123"
+      S3_BUCKET: "obs-logs"
+    volumes:
+      - seaweed_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8333/status || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # 2. Transactional DuckLake Metadata Catalog (Postgres)
+  catalog-db:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: "ducklake"
+      POSTGRES_PASSWORD: "ducklake_secret"
+      POSTGRES_DB: "obs_catalog"
+    volumes:
+      - pg_catalog_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ducklake -d obs_catalog"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # 3. OTLP HTTP Receiver + dlt DuckLake Pipeline (Replaces Vector + Maintainer)
+  otel-ingestor:
+    image: python:3.12-slim
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+      catalog-db:
+        condition: service_healthy
+    ports:
+      - "4318:4318" # OTLP HTTP endpoint
+    environment:
+      # Native dlt DuckLake destination config
+      DESTINATION__DUCKLAKE__CREDENTIALS__CATALOG: "postgresql://ducklake:ducklake_secret@catalog-db:5432/obs_catalog"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__BUCKET_URL: "s3://obs-logs/ducklake"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__ENDPOINT_URL: "http://seaweedfs:8333"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__AWS_ACCESS_KEY_ID: "admin"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__AWS_SECRET_ACCESS_KEY: "secret123"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__REGION_NAME: "us-east-1"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__AWS_S3_ALLOW_UNSAFE_RENAME: "true"
+    volumes:
+      - ./otel_dlt_receiver.py:/app/otel_dlt_receiver.py:ro
+    working_dir: /app
+    command: >
+      sh -c "pip install -q 'dlt[duckdb,parquet]' psycopg2-binary s3fs fastapi uvicorn &&
+             python otel_dlt_receiver.py"
+
+  # 4. Demo App emitting OTel Wide Events
+  demo-app:
+    image: python:3.12-slim
+    depends_on:
+      - otel-ingestor
+    volumes:
+      - ./app:/app
+    working_dir: /app
+    command: >
+      sh -c "pip install -q opentelemetry-api opentelemetry-sdk opentelemetry-exporter-otlp-proto-http &&
+             python app.py"
+
+  # 5. On-Demand DuckDB CLI (run via: docker compose run --rm duckdb)
+  duckdb:
+    image: duckdb/duckdb:latest
+    depends_on:
+      - seaweedfs
+      - catalog-db
+    profiles: ["cli"]
+    environment:
+      S3_ACCESS_KEY: "admin"
+      S3_SECRET_KEY: "secret123"
+      S3_REGION: "us-east-1"
+      S3_ENDPOINT: "seaweedfs:8333"
+      S3_URL_STYLE: "path"
+      S3_USE_SSL: "false"
+      PG_HOST: "catalog-db"
+      PG_PORT: "5432"
+      PG_USER: "ducklake"
+      PG_PASSWORD: "ducklake_secret"
+      PG_DB: "obs_catalog"
+      LAKE_DATA_PATH: "s3://obs-logs/ducklake/"
+    volumes:
+      - ./init.sql:/init.sql:ro
+    command: ["-init", "/init.sql"]
+
+volumes:
+  seaweed_data:
+  pg_catalog_data:
+Use code with caution.
+
+2. otel_dlt_receiver.py (OTLP Receiver + dlt DuckLake Writer)
+
+This FastAPI + dlt service accepts standard OTLP HTTP JSON/Protobuf payloads on /v1/traces and /v1/logs, promotes core OTel attributes, packs overflow attributes into attributes_json, buffers events in memory, and flushes them directly into DuckLake every 10 seconds via pipeline.run().
+python
+import asyncio
+import json
+import threading
+from datetime import datetime, timezone
+from fastapi import FastAPI, Request
+import uvicorn
+import dlt
+
+app = FastAPI()
+buffer = []
+buffer_lock = threading.Lock()
+
+# Configure native dlt DuckLake pipeline (Dataset name maps to DuckLake schema)
+pipeline = dlt.pipeline(
+    pipeline_name="otel_obs_pipeline",
+    destination="ducklake",
+    dataset_name="obs",
+)
+
+PROMOTED_KEYS = {
+    "service.name": "service_name",
+    "deployment.environment.name": "env",
+    "service.version": "build_hash",
+    "http.request.method": "http_method",
+    "http.route": "http_route",
+    "http.response.status_code": "status_code",
+    "duration_ms": "duration_ms",
+    "user.id": "user_id",
+    "exception.type": "error_type",
+    "exception.message": "error_msg",
+}
+
+def extract_otel_attrs(attr_list: list) -> dict:
+    """Converts OTel [{key, value: {stringValue/intValue/...}}] into a flat dict."""
+    out = {}
+    for item in attr_list or []:
+        k = item.get("key")
+        v_obj = item.get("value", {})
+        if not k or not v_obj:
+            continue
+        # Extract the first populated typed value
+        val = next(iter(v_obj.values()), None)
+        out[k] = val
+    return out
+
+def normalize_span(span: dict, resource_attrs: dict) -> dict:
+    raw = {**resource_attrs, **extract_otel_attrs(span.get("attributes", []))}
+    start_ns = int(span.get("startTimeUnixNano", 0))
+    ts = datetime.fromtimestamp(start_ns / 1e9, tz=timezone.utc) if start_ns else datetime.now(timezone.utc)
+
+    event = {
+        "timestamp": ts,
+        "trace_id": span.get("traceId", ""),
+        "span_id": span.get("spanId", ""),
+        "event_name": span.get("name", "unknown"),
+        "severity": "ERROR" if span.get("status", {}).get("code") == 2 else "INFO",
+        "service_name": "unknown",
+        "env": "local",
+        "build_hash": "",
+        "http_method": "",
+        "http_route": "",
+        "status_code": 0,
+        "duration_ms": 0.0,
+        "user_id": "",
+        "error_type": "",
+        "error_msg": "",
+    }
+
+    for otel_k, col_name in PROMOTED_KEYS.items():
+        if otel_k in raw:
+            val = raw.pop(otel_k)
+            if col_name == "status_code":
+                event[col_name] = int(val)
+            elif col_name == "duration_ms":
+                event[col_name] = float(val)
+            else:
+                event[col_name] = str(val)
+
+    # Remaining dynamic attributes go into the JSON overflow bag
+    event["attributes_json"] = json.dumps(raw)
+    return event
+
+@app.post("/v1/traces")
+async def receive_traces(request: Request):
+    payload = await request.json()
+    rows = []
+    for rs in payload.get("resourceSpans", []):
+        res_attrs = extract_otel_attrs(rs.get("resource", {}).get("attributes", []))
+        for ss in rs.get("scopeSpans", []):
+            for span in ss.get("spans", []):
+                rows.append(normalize_span(span, res_attrs))
+
+    with buffer_lock:
+        buffer.extend(rows)
+    return {"partialSuccess": {}}
+
+async def flush_loop():
+    """Flushes buffered wide events into DuckLake every 10 seconds."""
+    while True:
+        await asyncio.sleep(10)
+        with buffer_lock:
+            if not buffer:
+                continue
+            batch = buffer[:]
+            buffer.clear()
+
+        try:
+            load_info = pipeline.run(
+                batch,
+                table_name="wide_events",
+                write_disposition="append",
+            )
+            print(f"dlt flushed {len(batch)} wide events to DuckLake: {load_info.loads_ids}")
+        except Exception as e:
+            print(f"dlt flush error: {e}")
+
+@app.on_event("startup")
+async def startup_event():
+    asyncio.create_task(flush_loop())
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=4318, log_level="warning")
+Use code with caution.
+
+3. Update app/app.py (Use OTLP JSON Encoding)
+
+OpenTelemetry's Python HTTP exporter defaults to binary Protobuf, while the lightweight otel_dlt_receiver.py above parses OTLP JSON (Content-Type: application/json). Either set OTEL_EXPORTER_OTLP_PROTOCOL=http/json in docker-compose.yml or pass OTLPSpanExporter with JSON encoding—even better, just add OTEL_EXPORTER_OTLP_PROTOCOL: "http/json" to demo-app in docker-compose.yml!
+yaml
+  demo-app:
+    image: python:3.12-slim
+    depends_on:
+      - otel-ingestor
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-ingestor:4318"
+      OTEL_EXPORTER_OTLP_PROTOCOL: "http/json"
+    volumes:
+      - ./app:/app
+    working_dir: /app
+    command: >
+      sh -c "pip install -q opentelemetry-api opentelemetry-sdk opentelemetry-exporter-otlp-proto-http &&
+             python app.py"
+Use code with caution.
+(In app/app.py, you can then simplify exporter = OTLPSpanExporter() with no hardcoded endpoint needed.)
+
+4. init.sql (Matches dlt's obs.wide_events Dataset)
+
+Because dlt writes into the dataset schema obs (dataset_name="obs"), init.sql attaches DuckLake and creates a top-level convenience view wide_events pointing to obs_lake.obs.wide_events:
+sql
+INSTALL httpfs; LOAD httpfs;
+INSTALL postgres; LOAD postgres;
+INSTALL ducklake; LOAD ducklake;
+
+CREATE OR REPLACE SECRET obs_s3 (
+    TYPE s3,
+    KEY_ID getenv('S3_ACCESS_KEY'),
+    SECRET getenv('S3_SECRET_KEY'),
+    REGION getenv('S3_REGION'),
+    ENDPOINT getenv('S3_ENDPOINT'),
+    URL_STYLE getenv('S3_URL_STYLE'),
+    USE_SSL getenv('S3_USE_SSL')
+);
+
+CREATE OR REPLACE SECRET obs_pg (
+    TYPE postgres,
+    HOST getenv('PG_HOST'),
+    PORT getenv('PG_PORT')::INT,
+    USER getenv('PG_USER'),
+    PASSWORD getenv('PG_PASSWORD'),
+    DATABASE getenv('PG_DB')
+);
+
+CREATE OR REPLACE SECRET obs_lake_secret (
+    TYPE ducklake,
+    METADATA_PATH '',
+    DATA_PATH getenv('LAKE_DATA_PATH'),
+    METADATA_PARAMETERS MAP {'TYPE': 'postgres', 'SECRET': 'obs_pg'}
+);
+
+ATTACH 'ducklake:obs_lake_secret' AS obs_lake;
+USE obs_lake;
+
+-- Expose dlt's managed table cleanly at the top level for CLI & LLM MCP queries
+CREATE OR REPLACE VIEW wide_events AS
+SELECT * FROM obs_lake.obs.wide_events;
+Use code with caution.
+
+Why dlt + DuckLake is the Gold-Standard MotherDuck Pattern
+
+1. Zero-Change Cloud Migration (destination="motherduck"): When moving to MotherDuck, you change destination="ducklake" in otel_dlt_receiver.py to destination="motherduck" and set DESTINATION__MOTHERDUCK__CREDENTIALS__PASSWORD="<your_token>". dlt natively understands MotherDuck's cloud DuckLake storage, Dual Execution, and batch loading.
+2. Automatic Schema Evolution: If you promote a new OTel attribute in PROMOTED_KEYS tomorrow, dlt automatically issues the ALTER TABLE statement against DuckLake before loading the batch—no manual DDL migrations required.
+3. Built-In Lineage & Load Tracking: dlt automatically populates _dlt_load_id and _dlt_id columns on every row, letting your LLM correlate exact ingestion batches with DuckLake snapshots (obs_lake.snapshots()).
+Would you like to add OTLP /v1/logs support alongside /v1/traces in otel_dlt_receiver.py (so logger.error() calls flow into the same wide_events table), or add scheduled DuckLake compaction right inside the dlt flush loop?
+
+Here is the updated otel_dlt_receiver.py (plus a quick update to app/app.py) that handles both OTLP /v1/traces and /v1/logs into a single unified wide_events table, and runs scheduled DuckLake compaction and snapshot cleanup directly inside the dlt flush loop using pipeline.sql_client().
+
+1. Updated otel_dlt_receiver.py
+
+• Unified Schema (signal_type): Adds a signal_type column ("trace" vs. "log") so your LLM can query across both traces and standalone logs simultaneously or filter by signal type.
+• OTLP /v1/logs Parsing: Extracts logRecords, maps OTel severityText (and numeric severityNumber fallbacks), and extracts log bodies (body.stringValue) into event_name / error_msg.
+• Built-In Compaction via pipeline.sql_client(): Every 60 seconds (configurable via COMPACT_INTERVAL_SECS), the background loop uses dlt’s own DuckDB connection to flush any inlined catalog rows and merge small Parquet files into larger blocks.
+python
+import asyncio
+import json
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from fastapi import FastAPI, Request
+import uvicorn
+import dlt
+
+buffer = []
+buffer_lock = threading.Lock()
+last_compaction = time.time()
+COMPACT_INTERVAL_SECS = 60
+
+# Native dlt DuckLake pipeline (Dataset name 'obs' maps to DuckLake schema)
+pipeline = dlt.pipeline(
+    pipeline_name="otel_obs_pipeline",
+    destination="ducklake",
+    dataset_name="obs",
+)
+
+PROMOTED_KEYS = {
+    "service.name": "service_name",
+    "deployment.environment.name": "env",
+    "service.version": "build_hash",
+    "http.request.method": "http_method",
+    "http.route": "http_route",
+    "http.response.status_code": "status_code",
+    "duration_ms": "duration_ms",
+    "user.id": "user_id",
+    "exception.type": "error_type",
+    "exception.message": "error_msg",
+}
+
+def extract_otel_attrs(attr_list: list) -> dict:
+    """Converts OTel [{key, value: {stringValue/intValue/...}}] into a flat dict."""
+    out = {}
+    for item in attr_list or []:
+        k = item.get("key")
+        v_obj = item.get("value", {})
+        if not k or not v_obj:
+            continue
+        val = next(iter(v_obj.values()), None)
+        out[k] = val
+    return out
+
+def build_wide_event(
+    *,
+    signal_type: str,
+    timestamp_ns: str | int,
+    trace_id: str,
+    span_id: str,
+    event_name: str,
+    severity: str,
+    raw_attrs: dict,
+) -> dict:
+    start_ns = int(timestamp_ns or 0)
+    ts = (
+        datetime.fromtimestamp(start_ns / 1e9, tz=timezone.utc)
+        if start_ns
+        else datetime.now(timezone.utc)
+    )
+
+    event = {
+        "timestamp": ts,
+        "signal_type": signal_type,
+        "trace_id": trace_id or "",
+        "span_id": span_id or "",
+        "event_name": event_name or "unknown",
+        "severity": severity or "INFO",
+        "service_name": "unknown",
+        "env": "local",
+        "build_hash": "",
+        "http_method": "",
+        "http_route": "",
+        "status_code": 0,
+        "duration_ms": 0.0,
+        "user_id": "",
+        "error_type": "",
+        "error_msg": "",
+    }
+
+    for otel_k, col_name in PROMOTED_KEYS.items():
+        if otel_k in raw_attrs:
+            val = raw_attrs.pop(otel_k)
+            if col_name == "status_code":
+                event[col_name] = int(val)
+            elif col_name == "duration_ms":
+                event[col_name] = float(val)
+            else:
+                event[col_name] = str(val)
+
+    # All remaining dynamic attributes go into the JSON overflow bag
+    event["attributes_json"] = json.dumps(raw_attrs)
+    return event
+
+def normalize_span(span: dict, resource_attrs: dict) -> dict:
+    raw = {**resource_attrs, **extract_otel_attrs(span.get("attributes", []))}
+    return build_wide_event(
+        signal_type="trace",
+        timestamp_ns=span.get("startTimeUnixNano", 0),
+        trace_id=span.get("traceId", ""),
+        span_id=span.get("spanId", ""),
+        event_name=span.get("name", "unknown"),
+        severity="ERROR" if span.get("status", {}).get("code") == 2 else "INFO",
+        raw_attrs=raw,
+    )
+
+def normalize_log(record: dict, resource_attrs: dict) -> dict:
+    raw = {**resource_attrs, **extract_otel_attrs(record.get("attributes", []))}
+    body_obj = record.get("body", {})
+    body_text = str(next(iter(body_obj.values()), "")) if isinstance(body_obj, dict) else str(body_obj)
+
+    # If a log record doesn't set exception.message explicitly, use body for errors
+    sev = record.get("severityText") or "INFO"
+    if sev.upper() in ("ERROR", "FATAL") and "exception.message" not in raw:
+        raw["exception.message"] = body_text
+
+    return build_wide_event(
+        signal_type="log",
+        timestamp_ns=record.get("timeUnixNano") or record.get("observedTimeUnixNano", 0),
+        trace_id=record.get("traceId", ""),
+        span_id=record.get("spanId", ""),
+        event_name=body_text[:120] if body_text else "log_record",
+        severity=sev.upper(),
+        raw_attrs=raw,
+    )
+
+async def flush_and_compact_loop():
+    """Flushes buffered OTel events into DuckLake every 10s and compacts periodically."""
+    global last_compaction
+    while True:
+        await asyncio.sleep(10)
+        with buffer_lock:
+            batch = buffer[:]
+            buffer.clear()
+
+        if batch:
+            try:
+                load_info = pipeline.run(
+                    batch,
+                    table_name="wide_events",
+                    write_disposition="append",
+                )
+                print(f"dlt flushed {len(batch)} wide events -> DuckLake (load {load_info.loads_ids})")
+            except Exception as e:
+                print(f"dlt flush error: {e}")
+
+        # Run DuckLake maintenance on schedule using dlt's native DuckDB SQL client
+        if time.time() - last_compaction >= COMPACT_INTERVAL_SECS:
+            try:
+                with pipeline.sql_client() as client:
+                    catalog = client.catalog_name
+                    client.execute_sql(f"CALL ducklake_flush_inlined_data('{catalog}');")
+                    client.execute_sql(
+                        f"CALL ducklake_merge_adjacent_files('{catalog}', 'wide_events', schema_name => 'obs');"
+                    )
+                last_compaction = time.time()
+                print("Compacted adjacent DuckLake Parquet files & flushed inlined data.")
+            except Exception as e:
+                # Safe to ignore before the first batch creates the 'wide_events' table
+                print(f"Compaction skipped/deferred: {e}")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(flush_and_compact_loop())
+    yield
+    task.cancel()
+
+app = FastAPI(lifespan=lifespan)
+
+@app.post("/v1/traces")
+async def receive_traces(request: Request):
+    payload = await request.json()
+    rows = []
+    for rs in payload.get("resourceSpans", []):
+        res_attrs = extract_otel_attrs(rs.get("resource", {}).get("attributes", []))
+        for ss in rs.get("scopeSpans", []):
+            for span in ss.get("spans", []):
+                rows.append(normalize_span(span, res_attrs))
+
+    with buffer_lock:
+        buffer.extend(rows)
+    return {"partialSuccess": {}}
+
+@app.post("/v1/logs")
+async def receive_logs(request: Request):
+    payload = await request.json()
+    rows = []
+    for rl in payload.get("resourceLogs", []):
+        res_attrs = extract_otel_attrs(rl.get("resource", {}).get("attributes", []))
+        for sl in rl.get("scopeLogs", []):
+            for record in sl.get("logRecords", []):
+                rows.append(normalize_log(record, res_attrs))
+
+    with buffer_lock:
+        buffer.extend(rows)
+    return {"partialSuccess": {}}
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=4318, log_level="warning")
+Use code with caution.
+
+2. Updated app/app.py (Emits Both Traces and Correlated Logs)
+
+Update app/app.py to configure both TracerProvider and LoggerProvider. Because Python's LoggingHandler automatically attaches the active span's trace_id and span_id to emitted logs, your LLM can now join traces and logs on trace_id inside wide_events:
+python
+import time
+import random
+import logging
+from opentelemetry import trace
+from opentelemetry._logs import set_logger_provider
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+
+resource = Resource.create({
+    "service.name": "checkout-api",
+    "service.version": "git-8f92a1c",
+    "deployment.environment.name": "local",
+})
+
+# 1. Traces Setup (reads OTEL_EXPORTER_OTLP_ENDPOINT & PROTOCOL from env)
+trace_provider = TracerProvider(resource=resource)
+trace_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+trace.set_tracer_provider(trace_provider)
+tracer = trace.get_tracer(__name__)
+
+# 2. Logs Setup (automatically correlates trace_id & span_id with active spans)
+logger_provider = LoggerProvider(resource=resource)
+logger_provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
+set_logger_provider(logger_provider)
+
+handler = LoggingHandler(level=logging.INFO, logger_provider=logger_provider)
+logger = logging.getLogger("checkout")
+logger.addHandler(handler)
+logger.setLevel(logging.INFO)
+
+routes = ["/api/v1/checkout", "/api/v1/cart", "/api/v1/catalog"]
+gateways = ["stripe", "adyen", "paypal"]
+
+print("Emitting correlated OTel traces & logs to dlt receiver...")
+while True:
+    route = random.choice(routes)
+    is_error = route == "/api/v1/checkout" and random.random() < 0.25
+    status = 502 if is_error else 200
+    duration = round(random.uniform(450, 1800) if is_error else random.uniform(12, 95), 2)
+    gateway = random.choice(gateways)
+    user_id = f"usr_{random.randint(1000, 1050)}"
+
+    with tracer.start_as_current_span("http.request") as span:
+        span.set_attributes({
+            "http.request.method": "POST" if "checkout" in route else "GET",
+            "http.route": route,
+            "http.response.status_code": status,
+            "duration_ms": duration,
+            "user.id": user_id,
+            "payment.gateway": gateway,
+        })
+        if is_error:
+            span.set_attributes({
+                "exception.type": "UpstreamGatewayTimeout",
+                "exception.message": "Payment provider timed out after 1500ms",
+            })
+            # Emits an OTLP log record sharing the exact same trace_id
+            logger.error(
+                f"Gateway {gateway} failed checkout for {user_id}",
+                extra={"payment.gateway": gateway, "user.id": user_id},
+            )
+
+    time.sleep(0.5)
+Use code with caution.
+
+3. Correlating Traces and Logs in DuckDB
+
+Once running, your wide_events table contains both "trace" and "log" rows sharing the same trace_id. Your LLM or CLI can inspect the full timeline of any failed request in a single query:
+sql
+SELECT 
+    timestamp,
+    signal_type,
+    severity,
+    event_name,
+    status_code,
+    duration_ms,
+    error_msg
+FROM wide_events
+WHERE trace_id = (
+    SELECT trace_id FROM wide_events WHERE status_code = 502 LIMIT 1
+)
+ORDER BY timestamp ASC;
+Use code with caution.
+Would you like to add OTLP gRPC support (port 4317) to otel_dlt_receiver.py for high-throughput services, or configure snapshot expiration and orphan file cleanup (ducklake_cleanup_old_files) inside the compaction loop?
+
+Adding OTLP gRPC support (port 4317) lets any high-throughput service (Go, Java, Rust, Node, or standard Python gRPC exporters) send binary Protobuf traces and logs directly into your dlt DuckLake pipeline without changing their default OTel SDK settings.
+Using google.protobuf.json_format.MessageToDict from opentelemetry-proto converts incoming binary gRPC ExportTraceServiceRequest and ExportLogsServiceRequest messages into the exact same dictionary structure your HTTP JSON parser already uses—requiring zero duplicate normalization logic.
+
+1. Update docker-compose.yml (otel-ingestor)
+
+Expose port 4317 alongside 4318 and add grpcio and opentelemetry-proto to the install command:
+yaml
+  otel-ingestor:
+    image: python:3.12-slim
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+      catalog-db:
+        condition: service_healthy
+    ports:
+      - "4317:4317" # OTLP gRPC endpoint
+      - "4318:4318" # OTLP HTTP endpoint
+    environment:
+      DESTINATION__DUCKLAKE__CREDENTIALS__CATALOG: "postgresql://ducklake:ducklake_secret@catalog-db:5432/obs_catalog"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__BUCKET_URL: "s3://obs-logs/ducklake"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__ENDPOINT_URL: "http://seaweedfs:8333"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__AWS_ACCESS_KEY_ID: "admin"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__AWS_SECRET_ACCESS_KEY: "secret123"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__REGION_NAME: "us-east-1"
+      DESTINATION__DUCKLAKE__CREDENTIALS__STORAGE__AWS_S3_ALLOW_UNSAFE_RENAME: "true"
+    volumes:
+      - ./otel_dlt_receiver.py:/app/otel_dlt_receiver.py:ro
+    working_dir: /app
+    command: >
+      sh -c "pip install -q 'dlt[duckdb,parquet]' psycopg2-binary s3fs fastapi uvicorn grpcio opentelemetry-proto &&
+             python otel_dlt_receiver.py"
+Use code with caution.
+
+2. Updated otel_dlt_receiver.py (Dual gRPC 4317 + HTTP 4318)
+
+This runs an async grpc.aio server on 0.0.0.0:4317 inside the same FastAPI lifespan loop. Both gRPC and HTTP feed into the same thread-safe buffer and flush into DuckLake via dlt.
+python
+import asyncio
+import json
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+
+import dlt
+import grpc
+import uvicorn
+from fastapi import FastAPI, Request
+from google.protobuf.json_format import MessageToDict
+from opentelemetry.proto.collector.logs.v1 import (
+    logs_service_pb2,
+    logs_service_pb2_grpc,
+)
+from opentelemetry.proto.collector.trace.v1 import (
+    trace_service_pb2,
+    trace_service_pb2_grpc,
+)
+
+buffer = []
+buffer_lock = threading.Lock()
+last_compaction = time.time()
+COMPACT_INTERVAL_SECS = 60
+
+pipeline = dlt.pipeline(
+    pipeline_name="otel_obs_pipeline",
+    destination="ducklake",
+    dataset_name="obs",
+)
+
+PROMOTED_KEYS = {
+    "service.name": "service_name",
+    "deployment.environment.name": "env",
+    "service.version": "build_hash",
+    "http.request.method": "http_method",
+    "http.route": "http_route",
+    "http.response.status_code": "status_code",
+    "duration_ms": "duration_ms",
+    "user.id": "user_id",
+    "exception.type": "error_type",
+    "exception.message": "error_msg",
+}
+
+
+def extract_otel_attrs(attr_list: list) -> dict:
+    """Converts OTel [{key, value: {stringValue/intValue/...}}] into a flat dict."""
+    out = {}
+    for item in attr_list or []:
+        k = item.get("key")
+        v_obj = item.get("value", {})
+        if not k or not v_obj:
+            continue
+        val = next(iter(v_obj.values()), None)
+        out[k] = val
+    return out
+
+
+def build_wide_event(
+    *,
+    signal_type: str,
+    timestamp_ns: str | int,
+    trace_id: str,
+    span_id: str,
+    event_name: str,
+    severity: str,
+    raw_attrs: dict,
+) -> dict:
+    start_ns = int(timestamp_ns or 0)
+    ts = (
+        datetime.fromtimestamp(start_ns / 1e9, tz=timezone.utc)
+        if start_ns
+        else datetime.now(timezone.utc)
+    )
+
+    event = {
+        "timestamp": ts,
+        "signal_type": signal_type,
+        "trace_id": trace_id or "",
+        "span_id": span_id or "",
+        "event_name": event_name or "unknown",
+        "severity": severity or "INFO",
+        "service_name": "unknown",
+        "env": "local",
+        "build_hash": "",
+        "http_method": "",
+        "http_route": "",
+        "status_code": 0,
+        "duration_ms": 0.0,
+        "user_id": "",
+        "error_type": "",
+        "error_msg": "",
+    }
+
+    for otel_k, col_name in PROMOTED_KEYS.items():
+        if otel_k in raw_attrs:
+            val = raw_attrs.pop(otel_k)
+            if col_name == "status_code":
+                event[col_name] = int(val)
+            elif col_name == "duration_ms":
+                event[col_name] = float(val)
+            else:
+                event[col_name] = str(val)
+
+    event["attributes_json"] = json.dumps(raw_attrs)
+    return event
+
+
+def normalize_span(span: dict, resource_attrs: dict) -> dict:
+    raw = {**resource_attrs, **extract_otel_attrs(span.get("attributes", []))}
+    status_code = span.get("status", {}).get("code")
+    is_err = status_code in (2, "STATUS_CODE_ERROR")
+    return build_wide_event(
+        signal_type="trace",
+        timestamp_ns=span.get("startTimeUnixNano", 0),
+        trace_id=span.get("traceId", ""),
+        span_id=span.get("spanId", ""),
+        event_name=span.get("name", "unknown"),
+        severity="ERROR" if is_err else "INFO",
+        raw_attrs=raw,
+    )
+
+
+def normalize_log(record: dict, resource_attrs: dict) -> dict:
+    raw = {**resource_attrs, **extract_otel_attrs(record.get("attributes", []))}
+    body_obj = record.get("body", {})
+    body_text = (
+        str(next(iter(body_obj.values()), ""))
+        if isinstance(body_obj, dict)
+        else str(body_obj)
+    )
+
+    sev = record.get("severityText") or "INFO"
+    if sev.upper() in ("ERROR", "FATAL") and "exception.message" not in raw:
+        raw["exception.message"] = body_text
+
+    return build_wide_event(
+        signal_type="log",
+        timestamp_ns=record.get("timeUnixNano") or record.get("observedTimeUnixNano", 0),
+        trace_id=record.get("traceId", ""),
+        span_id=record.get("spanId", ""),
+        event_name=body_text[:120] if body_text else "log_record",
+        severity=sev.upper(),
+        raw_attrs=raw,
+    )
+
+
+def ingest_trace_payload(payload: dict):
+    rows = []
+    for rs in payload.get("resourceSpans", []):
+        res_attrs = extract_otel_attrs(rs.get("resource", {}).get("attributes", []))
+        for ss in rs.get("scopeSpans", []):
+            for span in ss.get("spans", []):
+                rows.append(normalize_span(span, res_attrs))
+    if rows:
+        with buffer_lock:
+            buffer.extend(rows)
+
+
+def ingest_log_payload(payload: dict):
+    rows = []
+    for rl in payload.get("resourceLogs", []):
+        res_attrs = extract_otel_attrs(rl.get("resource", {}).get("attributes", []))
+        for sl in rl.get("scopeLogs", []):
+            for record in sl.get("logRecords", []):
+                rows.append(normalize_log(record, res_attrs))
+    if rows:
+        with buffer_lock:
+            buffer.extend(rows)
+
+
+# --- OTLP gRPC Servicers (Port 4317) ---
+class TraceServicer(trace_service_pb2_grpc.TraceServiceServicer):
+    async def Export(self, request, context):
+        payload = MessageToDict(request, preserving_proto_field_name=False)
+        ingest_trace_payload(payload)
+        return trace_service_pb2.ExportTraceServiceResponse()
+
+
+class LogsServicer(logs_service_pb2_grpc.LogsServiceServicer):
+    async def Export(self, request, context):
+        payload = MessageToDict(request, preserving_proto_field_name=False)
+        ingest_log_payload(payload)
+        return logs_service_pb2.ExportLogsServiceResponse()
+
+
+async def start_grpc_server():
+    server = grpc.aio.server()
+    trace_service_pb2_grpc.add_TraceServiceServicer_to_server(TraceServicer(), server)
+    logs_service_pb2_grpc.add_LogsServiceServicer_to_server(LogsServicer(), server)
+    server.add_insecure_port("0.0.0.0:4317")
+    await server.start()
+    print("OTLP gRPC receiver listening on 0.0.0.0:4317")
+    return server
+
+
+async def flush_and_compact_loop():
+    """Flushes buffered OTel events into DuckLake every 10s and compacts periodically."""
+    global last_compaction
+    while True:
+        await asyncio.sleep(10)
+        with buffer_lock:
+            batch = buffer[:]
+            buffer.clear()
+
+        if batch:
+            try:
+                load_info = pipeline.run(
+                    batch,
+                    table_name="wide_events",
+                    write_disposition="append",
+                )
+                print(
+                    f"dlt flushed {len(batch)} wide events -> DuckLake (load {load_info.loads_ids})"
+                )
+            except Exception as e:
+                print(f"dlt flush error: {e}")
+
+        if time.time() - last_compaction >= COMPACT_INTERVAL_SECS:
+            try:
+                with pipeline.sql_client() as client:
+                    catalog = client.catalog_name
+                    client.execute_sql(f"CALL ducklake_flush_inlined_data('{catalog}');")
+                    client.execute_sql(
+                        f"CALL ducklake_merge_adjacent_files('{catalog}', 'wide_events', schema_name => 'obs');"
+                    )
+                last_compaction = time.time()
+                print("Compacted adjacent DuckLake Parquet files & flushed inlined data.")
+            except Exception as e:
+                print(f"Compaction skipped/deferred: {e}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    grpc_server = await start_grpc_server()
+    flush_task = asyncio.create_task(flush_and_compact_loop())
+    yield
+    flush_task.cancel()
+    await grpc_server.stop(grace=5)
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+# --- OTLP HTTP Endpoints (Port 4318) ---
+@app.post("/v1/traces")
+async def receive_traces(request: Request):
+    ingest_trace_payload(await request.json())
+    return {"partialSuccess": {}}
+
+
+@app.post("/v1/logs")
+async def receive_logs(request: Request):
+    ingest_log_payload(await request.json())
+    return {"partialSuccess": {}}
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=4318, log_level="warning")
+Use code with caution.
+
+3. Switching demo-app to Standard OTLP gRPC
+
+With port 4317 live, you can switch demo-app in docker-compose.yml to use the standard gRPC exporter (and drop the http/json override):
+yaml
+  demo-app:
+    image: python:3.12-slim
+    depends_on:
+      - otel-ingestor
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-ingestor:4317"
+      OTEL_EXPORTER_OTLP_INSECURE: "true"
+    volumes:
+      - ./app:/app
+    working_dir: /app
+    command: >
+      sh -c "pip install -q opentelemetry-api opentelemetry-sdk opentelemetry-exporter-otlp-proto-grpc &&
+             python app.py"
+Use code with caution.
+(In app/app.py, swap the two exporter imports to opentelemetry.exporter.otlp.proto.grpc.trace_exporter and opentelemetry.exporter.otlp.proto.grpc._log_exporter.)
+
+Quick Note on trace_id / span_id Formatting Over gRPC
+
+In gRPC Protobuf, trace_id and span_id are raw bytes fields, which MessageToDict base64-encodes automatically. If you want lowercase 32-character hex strings (matching OTLP JSON and Jaeger/Grafana conventions), add a two-line helper when normalizing gRPC payloads:
+python
+import base64
+
+def b64_to_hex(val: str) -> str:
+    if not val:
+        return ""
+    try:
+        # gRPC bytes serialize as base64; HTTP JSON is already hex
+        return base64.b64decode(val).hex() if len(val) in (12, 24) else val
+    except Exception:
+        return val
+Use code with caution.
+Would you like to add snapshot expiration and orphan Parquet file cleanup (ducklake_expire_snapshots + ducklake_cleanup_old_files) to the compaction loop, or see how to switch dlt from local DuckLake to MotherDuck with a single environment variable toggle?
+
+
+When comparing your OTel + dlt + DuckLake (Parquet/S3) stack against dedicated LLM harness logging tools (such as Langfuse, Arize Phoenix, LangSmith, Braintrust, or Helicone), you are essentially comparing a general-purpose, composable observability data lakehouse against purpose-built AI/LLM workflow platforms.
+While both rely heavily on OpenTelemetry under the hood today (via OTel GenAI semantic conventions and OpenInference), their architectures optimize for very different priorities.
+
+Side-by-Side Comparison
+
+
+Dimension	Your Stack (OTel + dlt + DuckLake)	Dedicated LLM Harness Logging (Langfuse, Phoenix, LangSmith, etc.)
+Core Architecture	Embedded OLAP (DuckDB) + Transactional Parquet Catalog (DuckLake) + S3.	Web App + Always-on OLTP/OLAP cluster (typically Postgres + ClickHouse + Redis + S3).
+Setup & Ops Complexity	Low-to-Moderate. 4 lightweight containers (SeaweedFS, Postgres, dlt, DuckDB), stateless query compute, zero background workers or queues.	Moderate-to-High (Self-Hosted). Often requires 6–10+ containers (ClickHouse, Postgres, Redis, MinIO, Web UI, async ingestion workers) to self-host, though SaaS is zero-ops.
+Ingestion & Query Performance	High analytical throughput, micro-batched latency (~5–10s). ZSTD Parquet compresses massive prompt/completion blobs 5x–15x; DuckDB scans millions of rows in sub-second SQL.	Sub-second live tailing & UI rendering. ClickHouse-backed platforms (like Langfuse v3 or Phoenix) ingest streaming spans in <1s and optimize specifically for nested trace-tree UIs.
+Token & Cost Analytics	DIY SQL. You compute token sums and dollar costs via SQL views or dlt normalization rules.	Turnkey. Built-in, auto-updated model pricing tables, per-user/session cost rollups, and latency-to-first-token (TTFT) histograms.
+Agent Trace Visualization	Tabular / SQL-first. Great for statistical slicing and LLM-driven SQL debugging via MCP, but lacks a visual multi-turn chat/tool-call tree UI out of the box.	Rich Purpose-Built UI. Interactive nested flamegraphs, formatted Markdown/JSON chat message viewers, multimodal (image/audio) rendering, and tool-call diffing.
+Evaluation & Prompt Management	External. You must wire your own eval scripts (ragas, deepeval, or custom Python) to read from DuckLake and write scores back.	Native Workflow Loop. Built-in LLM-as-a-Judge online evaluators, human annotation queues, dataset curation ("add failed trace to eval set"), and versioned prompt registries.
+Unified System Correlation	Native & Seamless. Infrastructure metrics, backend API errors, DB queries, and LLM agent steps live in the exact same wide_events table.	Siloed. Captures the LLM chain well, but correlating an agent failure with a downstream Kubernetes OOM or Postgres lock requires jumping to another tool.
+AI / MCP Debugging	First-Class. Direct, unrestricted SQL + time-travel snapshots (AT VERSION) over your entire dataset via mcp-server-motherduck.	API-Constrained. Most expose REST/Python SDKs or basic MCP tools limited to pre-defined filter endpoints rather than arbitrary analytical SQL.
+
+
+Key Trade-Offs: Where Each Wins
+
+
+1. Where Your DuckLake Stack Beats LLM Harnesses
+
+• Full-Stack Root Cause Analysis: Modern AI agents don't fail in a vacuum—they fail because a tool call hit a 502 from your checkout service or a database query timed out. Because your dlt receiver ingests both standard backend OTel traces/logs and LLM spans into one wide_events table, an AI debugging agent can trace a single trace_id from the user's prompt all the way down to a microservice exception.
+• Extreme Storage Economics for Long Prompts: Agentic loops regularly stuff 50k–200k tokens of system prompts, RAG context, and tool definitions into every single step. Storing raw JSON in Postgres or Elasticsearch becomes wildly expensive fast. ZSTD-compressed Parquet in DuckLake deduplicates repeated system prompts across row groups with massive compression ratios at object-storage pennies per gigabyte.
+• Zero Vendor Lock-In & Local/Offline Parity: Your entire telemetry store is open Parquet files governed by an open SQL catalog. You can run the exact same stack offline on a laptop, in an air-gapped VPC, or scaled up on MotherDuck.
+
+2. Where Dedicated LLM Harnesses Beat Your Stack
+
+• Visualizing Multi-Turn Agent Trees: When an autonomous agent loops 15 times, spawns sub-agents, and calls 8 tools, reading raw rows in a SQL table is painful for a human. Tools like Arize Phoenix or Langfuse render collapsible conversation threads, token heatmaps, and structured tool input/output cards that make human inspection effortless.
+• The "Data Flywheel" (Prod Trace → Dataset → Eval): LLM harnesses are designed as active engineering workspaces, not just passive log sinks. Clicking a button on a bad production trace to turn it into a regression test case, running an LLM-as-a-judge rubric over yesterday's traffic, and comparing Prompt v12 vs. v13 side-by-side are workflows you would have to build yourself on top of DuckLake.
+
+The Hybrid "Best of Both Worlds" Pattern
+
+You don't actually have to choose one or the other. Because both ecosystems now speak OpenTelemetry (OTLP) natively (via openinference or OTel gen_ai.* attributes):
+1. Instrument Once with OTel: Emit gen_ai.usage.input_tokens, gen_ai.prompt, gen_ai.completion, and tool spans from your LLM harness (e.g., PydanticAI, LangGraph, Vercel AI SDK, or LiteLLM) to a local OTel Collector (or fan-out in your otel_dlt_receiver.py).
+2. Fan Out to Both:
+	• Send 100% of all backend + LLM wide events into your DuckLake stack for cheap long-term retention, cross-service debugging, and MCP SQL analysis.
+	• Optionally forward sampled or interactive LLM traces to Arize Phoenix (which can also run locally in Docker) or Langfuse whenever human engineers need a visual prompt playground, trace tree viewer, or annotation UI.
+Are you logging a specific LLM framework or agent harness (e.g., LangGraph, PydanticAI, LiteLLM, Claude Agent SDK, or custom)? If so, I can show you how to map its OTel gen_ai.* attributes cleanly into your PROMOTED_KEYS schema so token usage, model names, and costs are first-class columns in DuckLake.
+
+That insight hits directly on one of the biggest shifts happening in agentic systems right now: moving from lossy, pre-summarized vector memory to lossless episodic event logs queried on demand via OLAP/SQL.
+Most current SOTA agent memory harnesses (like Mem0, Zep, or standard RAG-over-chat-history) rely on two lossy steps:
+1. Write-time compression: Summarizing or extracting "facts" into a vector DB or knowledge graph when an event happens—permanently discarding exact error codes, raw tool outputs, file diffs, and intermediate Chain-of-Thought (CoT) reasoning.
+2. Read-time fuzzy retrieval: Relying on top-k cosine similarity, which is notoriously bad at temporal ordering ("what happened right before the build broke?"), exact identifier lookups ("every time STRIPE_ERR_402 appeared"), and global aggregations ("which tool fails most often in this repo?").
+Using DuckLake + DuckDB as an Agent's Episodic Memory Engine flips that paradigm completely.
+
+Why DuckLake OLAP Beats Traditional Harness Memory
+
+
+Capability	Traditional Vector / Summary Memory	DuckLake Episodic Memory (Wide Events)
+Fidelity	Lossy. Summaries strip away exact stack traces, CLI flags, and subtle reasoning steps.	100% Lossless. Every prompt, CoT block, tool call, argument, output, and outcome is preserved verbatim in ZSTD Parquet.
+Temporal & Causal Queries	Weak. Vector search struggles with "the last 3 times we touched auth.py" or causal sequences across turns.	Native SQL. Window functions (LAG, LEAD), session grouping, and exact timestamp slicing reconstruct causal chains effortlessly.
+Exact & Analytical Recall	Poor. Cannot reliably count frequencies, compute success rates, or grep exact hashes across 10,000 turns.	Sub-Second OLAP. Full-text search (fts extension), regex matching, and aggregations over millions of past turns.
+Cross-Agent Collective Memory	Siloed or Complex. Requires complex graph merging or namespace syncing.	Instant & Multi-Tenant. Every agent instance writes to obs.wide_events with agent_id and session_id; any agent can query the collective history of all peer agents immediately.
+Time-Travel & Rollback	Rare. Hard to inspect what an agent "knew" at a specific point in time.	Built-In (AT VERSION). Query the exact state of memory before a bad trajectory or corrupted state occurred.
+
+
+How to Optimize This Specifically for Agent Memory
+
+To make DuckLake feel like a true cognitive memory engine rather than just a passive debug log, add three lightweight enhancements to the stack we built:
+
+1. Promote Agent-Specific Columns in otel_dlt_receiver.py
+
+Extend PROMOTED_KEYS with standard OTel GenAI & agentic attributes so the agent can filter its own history cleanly:
+• gen_ai.system / gen_ai.request.model → model_name
+• gen_ai.agent.name / session.id → agent_id, session_id
+• gen_ai.tool.name → tool_name
+• gen_ai.usage.input_tokens / output_tokens → input_tokens, output_tokens
+• turn.outcome (e.g., "success", "tool_error", "user_correction") → outcome
+• Store full CoT blocks, prompts, and tool payloads in content_json (or dedicated reasoning_text / tool_output columns so DuckDB’s ZSTD dictionary compression crushes repeated system prompts).
+
+2. Enable DuckDB Full-Text Search (BM25) Alongside SQL
+
+Pure SQL LIKE '%timeout%' is great, but adding DuckDB's native fts extension gives the agent hybrid lexical + structured recall inside the exact same engine:
+sql
+INSTALL fts; LOAD fts;
+-- Build a BM25 full-text index over reasoning traces and tool outputs
+PRAGMA create_fts_index('obs.wide_events', 'span_id', 'event_name', 'error_msg', 'attributes_json');
+Use code with caution.
+Now the LLM can run a single SQL query combining BM25 keyword relevance, exact metadata filters (service_name = 'checkout-api'), and outcome weighting (WHERE outcome = 'success').
+
+3. Expose Purpose-Built "Memory Views" in init.sql
+
+Instead of making the agent write complex window functions from scratch every time it wakes up, give it clean SQL views in init.sql that mirror human memory types:
+• episodic_sessions (Session Summaries): One row per past session showing start/end time, user goal, tools used, total tokens, and final outcome.
+• procedural_lessons (Past Failures & Fixes): Filtered view of sessions where an error occurred (severity = 'ERROR') followed by a subsequent successful turn in the same session_id—allowing the agent to query "how did I (or another agent) fix this exact error last time?"
+
+The One Caveat: Write Latency for Intra-Session Memory
+
+• Cross-Session & Multi-Agent Memory (Seconds to Months): Your dlt 10-second flush + DuckLake is ideal. When an agent starts a new task, it queries its entire historical memory across all past runs in milliseconds.
+• Intra-Session Working Memory (Current Turn): Keep the active conversation's immediate turns in the harness's in-context message array (or rely on DuckLake's Data Inlining with flush_loop set to 1–2 seconds for high-priority turn.complete events) so the agent never hits a 10-second blind spot if it queries its own very last tool call.
+Would you like to build out those agent memory SQL views (episodic_sessions and procedural_lessons) + BM25 full-text search in init.sql, or see how to emit structured CoT and tool-outcome events from a harness like PydanticAI, LangGraph, or a custom loop?
+
 
 $$$$$$$$$$$$$
 
